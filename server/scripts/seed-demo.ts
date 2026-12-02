@@ -10,6 +10,10 @@ import { mulberry32, privatiseTrigger, type Rng } from '../../src/core/privacy';
 import { addDays, isoWeek } from '../../src/core/time';
 import type { InterventionId, NudgeTrigger, RiskBand, RiskFactor } from '../../src/core/types';
 import { openStore } from '../src/db';
+import { openModelStore } from '../src/modelStore';
+import { aggregateRound, clientUpdate, type LabelledExample } from '../../src/core/federated';
+import { gaussian } from '../../src/core/privacy';
+import { MODEL_DIM, predict } from '../../src/core/risk';
 
 const path = process.env.DB_PATH ?? './data/demo.db';
 if (!/demo|test|tmp/i.test(path)) {
@@ -89,3 +93,29 @@ for (const c of cohorts) {
 }
 store.close();
 console.log(`Seeded ${total} synthetic triggers into ${path}`);
+
+// ---- Federated learning demo: one released round, one candidate awaiting review, some pending updates.
+const models = openModelStore(path);
+const TRUE = [-2.6, 0.5, 0.4, 0.2, 1.6, 0.3, 0.8];
+const examples = (n: number): LabelledExample[] =>
+  Array.from({ length: n }, () => {
+    const x = [1, ...Array.from({ length: MODEL_DIM - 2 }, () => Math.max(0, gaussian(rng) * 1.2)), Math.floor(rng() * 3)];
+    return { x, y: (rng() < predict({ version: 0, weights: TRUE }, x) ? 1 : 0) as 0 | 1 };
+  });
+const round = (status: 'active' | 'candidate') => {
+  const base = models.active();
+  const deltas = Array.from({ length: 100 }, () => clientUpdate(base, examples(8), rng)!.delta);
+  const r = aggregateRound(base, deltas);
+  if (!r.ok) throw new Error(r.reason);
+  const version = models.nextVersion();
+  models.insertModel({ version, weights: r.model.weights, status: 'candidate', parentVersion: base.version, clients: r.clients, stepNorm: r.stepNorm, note: 'Synthetic demo round' });
+  if (status === 'active') models.promote(version);
+};
+if (models.active().version === 1 && !models.candidate()) {
+  round('active');
+  round('candidate');
+  const active = models.active();
+  models.addUpdates(active.version, Array.from({ length: 37 }, () => ({ delta: clientUpdate(active, examples(8), rng)!.delta, exampleBucket: 8 })));
+  console.log('Seeded synthetic model history: v2 released, v3 candidate, 37 pending updates');
+}
+models.close();

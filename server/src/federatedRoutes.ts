@@ -1,0 +1,98 @@
+import type { Hono, MiddlewareHandler } from 'hono';
+import { bearerAuth } from 'hono/bearer-auth';
+import { bodyLimit } from 'hono/body-limit';
+import type { Config } from './config';
+import { maybeRunRound, privacySummary, validateUpdate } from './federated';
+import type { ModelRecord, ModelStore } from './modelStore';
+
+export const MAX_UPDATE_BATCH = 5;
+
+const publicModel = (m: ModelRecord) => ({ version: m.version, weights: m.weights });
+
+export function mountFederated(
+  app: Hono,
+  opts: { config: Config; models: ModelStore; rateLimit: MiddlewareHandler },
+) {
+  const { config, models } = opts;
+  const anyKey = bearerAuth({ token: [...config.ingestKeys, ...config.staffKeys, ...config.adminKeys] });
+  const ingest = bearerAuth({ token: config.ingestKeys });
+  const readers = bearerAuth({ token: [...config.staffKeys, ...config.adminKeys] });
+  const admin: MiddlewareHandler = config.adminKeys.length
+    ? bearerAuth({ token: config.adminKeys })
+    : async (c) => c.json({ error: 'model promotion is disabled: no ADMIN_KEYS configured' }, 403);
+
+  // ---- Apps: fetch the active model -----------------------------------------
+  app.get('/v1/model', anyKey, (c) => {
+    c.header('cache-control', 'no-store');
+    return c.json({
+      ...publicModel(models.active()),
+      dp: { clipNorm: config.flClipNorm, noiseMultiplier: config.flNoiseMultiplier },
+    });
+  });
+
+  // ---- Apps: submit noised updates -----------------------------------------
+  app.post(
+    '/v1/model-updates',
+    bodyLimit({ maxSize: 8 * 1024, onError: (c) => c.json({ error: 'payload too large' }, 413) }),
+    ingest,
+    opts.rateLimit,
+    async (c) => {
+      let body: unknown;
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: 'invalid JSON' }, 400);
+      }
+      const items = (body as { updates?: unknown })?.updates;
+      if (!Array.isArray(items) || items.length === 0 || items.length > MAX_UPDATE_BATCH) {
+        return c.json({ error: `body must be { "updates": [...] } with 1–${MAX_UPDATE_BATCH} items` }, 400);
+      }
+      const active = models.active();
+      if (models.pendingCount(active.version) + items.length > config.flMaxPending) {
+        return c.json({ error: 'not accepting updates for this model version right now' }, 503);
+      }
+      const valid: { delta: number[]; exampleBucket: number }[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const r = validateUpdate(items[i], config, active.version);
+        if (!r.ok) return c.json({ error: `updates[${i}]: ${r.error}`, activeVersion: active.version }, r.status);
+        valid.push({ delta: r.delta, exampleBucket: r.exampleBucket });
+      }
+      models.addUpdates(active.version, valid);
+      maybeRunRound(models, config);
+      return c.json({ accepted: valid.length }, 202);
+    },
+  );
+
+  // ---- Staff: model status --------------------------------------------------
+  app.get('/v1/model/status', readers, (c) => {
+    const active = models.active();
+    const candidate = models.candidate();
+    return c.json({
+      active,
+      candidate,
+      pendingUpdates: models.pendingCount(active.version),
+      roundSize: config.roundSize,
+      promotionEnabled: config.adminKeys.length > 0,
+      history: models.history(20),
+      privacy: privacySummary(config),
+    });
+  });
+
+  // ---- Admin: decide on a candidate ----------------------------------------
+  const decide = (action: 'promote' | 'reject') =>
+    app.post(`/v1/model/candidates/:version/${action}`, admin, async (c) => {
+      const version = Number(c.req.param('version'));
+      const cand = models.candidate();
+      if (!cand || cand.version !== version) return c.json({ error: 'no such candidate' }, 404);
+      if (action === 'promote') {
+        models.promote(version);
+      } else {
+        models.setStatus(version, 'rejected', 'Rejected by admin');
+        // Updates collected while this candidate waited still target the active model, so the next round can use them.
+        maybeRunRound(models, config);
+      }
+      return c.json({ ok: true, active: publicModel(models.active()) });
+    });
+  decide('promote');
+  decide('reject');
+}

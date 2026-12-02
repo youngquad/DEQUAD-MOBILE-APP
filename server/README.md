@@ -1,7 +1,8 @@
-# DEQUAD trigger server
+# DEQUAD server
 
-Receives the anonymous, randomised weekly triggers from the DEQUAD app. It turns them into **cohort-level
-estimates** for university support teams, and never holds anything about an individual student.
+Two services in one small server: (1) the **trigger service** receives the anonymous, randomised weekly triggers from the DEQUAD app. It turns them into **cohort-level
+estimates** for university support teams, and never holds anything about an individual student. (2) The **federated learning service**
+improves the shared risk model from noisy on-device updates, with a person approving every release.
 
 Node ≥ 22.13 (uses built-in `node:sqlite`), [Hono](https://hono.dev).
 
@@ -31,6 +32,10 @@ EXPO_PUBLIC_TRIGGER_ENDPOINT=https://triggers.example.ac.uk EXPO_PUBLIC_INGEST_K
 | `GET /v1/cohorts/:cohort/weeks/:isoWeek/summary` | staff key | Debiased estimates, with 95% confidence intervals, of risk bands, main factors and chosen interventions. |
 | `GET /v1/cohorts/:cohort/trend?weeks=8` | staff key | Week-by-week estimated share of students in the "elevated" and "emerging" bands. Unpublished weeks are marked, not skipped. |
 | `GET /v1/cohorts` | staff key | Cohorts that have met the reporting threshold at least once (smaller ones aren't listed). |
+| `GET /v1/model` | ingest, staff or admin key | Active model `{version, weights, dp}` for apps to download. |
+| `POST /v1/model-updates` | ingest key | Body `{ "updates": [FederatedUpdate, …] }`, 1–5 items. `202`, or `409 {activeVersion}` if computed against an old model. |
+| `GET /v1/model/status` | staff or admin key | Active model, candidate, updates waiting, version history and privacy settings. |
+| `POST /v1/model/candidates/:v/promote` · `/reject` | admin key | Release or reject the candidate. |
 | `GET /healthz` | none | Liveness check. |
 | `GET /dashboard` | page is public, data needs a staff key | Staff dashboard (see below). |
 
@@ -78,6 +83,47 @@ The dashboard is three static files in `public/dashboard/`, with no build step a
 with a strict CSP: no inline script or style, same-origin requests only, no framing. All data is inserted as text,
 never as HTML.
 
+## Federated learning
+
+How a round works:
+
+1. The app downloads the active model (`GET /v1/model`). It only accepts a model that passes `isValidModel`:
+   right shape, finite weights, |w| ≤ 10. It only adopts a server DP policy that is **at least as private** as
+   its built-in clip 1 / noise ×1, so a compromised server can't weaken it.
+2. Each week, consenting devices compute a gradient on their own labelled weeks (labels come from the
+   student's own later check-ins), clip it, add Gaussian noise and upload it. **Each device sends at most one
+   update per model version.**
+3. The server rejects updates that are malformed, carry extra fields, claim different DP settings, target an
+   old model version (`409`), or have a norm that's implausibly large for an honest clipped-and-noised update.
+4. When `FL_ROUND_SIZE` updates are waiting, the server combines them with a **coordinate-wise trimmed mean**
+   (10% trimmed from each end), which limits the influence of fake updates. That produces a **candidate**. A
+   candidate that moves too far (`FL_MAX_STEP_NORM`) or has out-of-range weights is automatically rejected and
+   recorded.
+5. **Apps keep using the active model until an admin approves the candidate** on the dashboard. The server
+   never sees student data, so it can't evaluate the candidate. Approval is where the fairness audit on
+   consented trial data belongs. While a candidate is waiting, updates keep arriving (up to `FL_MAX_PENDING`)
+   but no new round runs. Rejecting the candidate lets the waiting updates form the next round. Approving it
+   discards them, because they were computed against the now-old model.
+
+Measured in `test/federated.test.ts` (synthetic ground truth):
+
+| Check | Result |
+|---|---|
+| 4 attackers in a round of 50 (8%), each sending the largest update the server accepts | intercept moves 0.06 with the trimmed mean, against 0.31 with a plain mean |
+| 8 approved rounds of 200 devices | held-out log-loss 0.598 → 0.548 (true model 0.532): about 75% of the gap closed |
+
+**Limits to be upfront about:**
+- **Learning is slow and levels off.** Clipping and noise bias each update towards zero. In the test, the
+  under-weighted mood signal moved from 0.80 to about 1.0 against a true 1.6. Fixes include larger rounds,
+  adaptive clipping, or more examples per update. Tuning these is real R&D.
+- **The privacy guarantee is local and modest.** Noise ×1 gives an indicative ε ≈ 4.8 per update. That number
+  comes from the classic Gaussian bound, which is only proven below ε = 1, so treat it as a rough guide. There is
+  no privacy accountant across rounds yet. Secure aggregation (so the server only ever sees the sum) would allow
+  much less noise per device for the same protection, and is the natural next step.
+- Fake updates are limited, not prevented: the same device-attestation gap as for triggers applies.
+- A compromised server could still release harmful weights inside the allowed bounds. Signing models (for
+  example with an offline key the app pins) would close that gap.
+
 ## Privacy and security design
 
 - **Nothing identifying is stored.** Each row holds only the 7 privatised fields. There's no IP address, user
@@ -110,8 +156,6 @@ never as HTML.
   could use it. Shuffling at write time, or storing per-week counts instead of rows, would remove this.
 - The `primaryFactor` and `intervention` estimates include a uniform background from students with nothing to
   report. Compare them across categories and weeks rather than reading them as absolute numbers.
-- There's no federated-learning aggregation endpoint yet. Model updates stay queued on the device, capped at
-  the 4 newest.
 - **The privacy budget sets how useful the numbers are.** ε = 3 is split evenly across risk band, factor and
   intervention, so the risk band, the field staff care about most, gets only ε = 1. Options are to give the risk
   band a larger share (for example 2 / 0.5 / 0.5), drop the intervention field, or use a shuffler. This is a

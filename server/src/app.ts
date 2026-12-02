@@ -11,6 +11,8 @@ import type { Config } from './config';
 import type { TriggerStore } from './db';
 import { validateTrigger } from './validate';
 import { mountDashboard } from './dashboard';
+import { mountFederated } from './federatedRoutes';
+import type { ModelStore } from './modelStore';
 
 export const MAX_BATCH = 10;
 
@@ -34,6 +36,7 @@ const windowParam = (v: string | undefined) => (v === '4' ? 4 : 1);
 export interface AppDeps {
   config: Config;
   store: TriggerStore;
+  models: ModelStore;
   now?: () => Date;
   /** How to identify a client for rate limiting. Never stored or logged. */
   clientKey?: (c: Context) => string;
@@ -64,13 +67,14 @@ const socketAddress = (c: Context) =>
   // @hono/node-server exposes the Node request as env.incoming
   (c.env as { incoming?: { socket?: { remoteAddress?: string } } })?.incoming?.socket?.remoteAddress ?? 'unknown';
 
-export function createApp({ config, store, now = () => new Date(), clientKey }: AppDeps) {
+export function createApp({ config, store, models, now = () => new Date(), clientKey }: AppDeps) {
   const keyOf =
     clientKey ??
     ((c: Context) =>
       (config.trustProxy && c.req.header('x-forwarded-for')?.split(',')[0]?.trim()) || socketAddress(c));
   const app = new Hono();
   const allow = rateLimiter(config.rateLimitPerMinute);
+  const allowUpdates = rateLimiter(config.rateLimitPerMinute);
 
   app.use(secureHeaders());
   if (config.corsOrigins.length) {
@@ -113,7 +117,7 @@ export function createApp({ config, store, now = () => new Date(), clientKey }: 
   );
 
   // ---- Aggregates (support teams) ------------------------------------------
-  const staff = bearerAuth({ token: config.staffKeys });
+  const staff = bearerAuth({ token: [...config.staffKeys, ...config.adminKeys] });
 
   // Only cohorts that have ever met the reporting threshold are listed, so the
   // list itself can't reveal that a tiny cohort exists.
@@ -158,6 +162,14 @@ export function createApp({ config, store, now = () => new Date(), clientKey }: 
     });
   });
 
+  mountFederated(app, {
+    config,
+    models,
+    rateLimit: async (c, next) => {
+      if (!allowUpdates(keyOf(c), now().getTime())) return c.json({ error: 'rate limited' }, 429);
+      await next();
+    },
+  });
   mountDashboard(app);
 
   app.notFound((c) => c.json({ error: 'not found' }, 404));

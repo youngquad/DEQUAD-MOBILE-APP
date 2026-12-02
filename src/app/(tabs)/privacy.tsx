@@ -46,9 +46,9 @@ export default function Privacy() {
         <Body muted>
           This is the complete content of everything queued to leave your phone.{' '}
           {TRIGGER_ENDPOINT
-            ? 'Weekly summaries are sent automatically while sharing is on.'
+            ? 'Items are sent automatically while the matching sharing option is on.'
             : 'No university server is configured in this build, so nothing is sent.'}{' '}
-          Model updates stay here until the shared-model service exists. Values in these summaries are deliberately
+          Values in these summaries are deliberately
           randomised, so they may not match what you see in the app. That’s what protects you.
         </Body>
         {state.outbox.length === 0 ? (
@@ -67,6 +67,16 @@ export default function Privacy() {
         {state.outbox.length > 0 ? (
           <Button label="Discard queued items" variant="secondary" onPress={() => dispatch({ type: 'clearOutbox' })} />
         ) : null}
+      </Card>
+
+      <Card>
+        <H2>Shared model</H2>
+        <Body>Version {state.model.version}</Body>
+        <Body muted>
+          The pattern-spotting model on your phone is improved using noisy updates from students who opt in. Your phone
+          contributes at most one update per model version. New versions are only released after review by university
+          staff.
+        </Body>
       </Card>
 
       <Card>

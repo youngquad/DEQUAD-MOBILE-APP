@@ -1,41 +1,73 @@
 /**
- * Uploads queued, already-privatised triggers to the trigger server.
+ * Talks to the DEQUAD server: uploads privatised triggers and noised model
+ * updates, and downloads the current shared model.
  *
  * Configure at build time:
- *   EXPO_PUBLIC_TRIGGER_ENDPOINT=https://triggers.example.ac.uk
+ *   EXPO_PUBLIC_TRIGGER_ENDPOINT=https://dequad.example.ac.uk
  *   EXPO_PUBLIC_INGEST_KEY=...
  * The ingest key ships inside the app, so treat it as an anti-spam token, not
- * a secret. It can only submit triggers; it can never read aggregates.
+ * a secret. It can submit data and fetch the model; it can never read aggregates.
  */
-import type { NudgeTrigger } from '../core/types';
+import { isValidModel, safeDpPolicy, type DpConfig } from '../core/federated';
+import type { RiskModel } from '../core/risk';
+import type { FederatedUpdate, NudgeTrigger } from '../core/types';
 import type { OutboxItem } from './store';
 
 export const TRIGGER_ENDPOINT = process.env.EXPO_PUBLIC_TRIGGER_ENDPOINT?.replace(/\/+$/, '') || null;
 const INGEST_KEY = process.env.EXPO_PUBLIC_INGEST_KEY ?? '';
-const MAX_BATCH = 10;
+
+const headers = { 'content-type': 'application/json', authorization: `Bearer ${INGEST_KEY}` };
 
 export interface UploadResult {
-  /** Outbox ids that can be removed: accepted, or permanently rejected (e.g. week too old). */
+  /** Outbox ids that can be removed: accepted, or permanently rejected. */
   done: string[];
-  /** True if the server asked us to back off or was unreachable. */
+  /** The server asked us to back off, or was unreachable. */
   retryLater: boolean;
+  /** The server has a newer model than the one these updates were computed against. */
+  modelStale?: boolean;
+}
+
+async function post(path: string, body: unknown): Promise<number | null> {
+  try {
+    const res = await fetch(`${TRIGGER_ENDPOINT}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
+    return res.status;
+  } catch {
+    return null;
+  }
 }
 
 export async function uploadTriggers(items: OutboxItem[]): Promise<UploadResult> {
-  const triggers = items.filter((i) => i.kind === 'trigger').slice(0, MAX_BATCH);
-  if (!TRIGGER_ENDPOINT || triggers.length === 0) return { done: [], retryLater: false };
+  const batch = items.filter((i) => i.kind === 'trigger').slice(0, 10);
+  if (!TRIGGER_ENDPOINT || batch.length === 0) return { done: [], retryLater: false };
+  const status = await post('/v1/triggers', { triggers: batch.map((t) => t.payload as NudgeTrigger) });
+  const ids = batch.map((t) => t.id);
+  if (status === 202) return { done: ids, retryLater: false };
+  // 400/422: this batch will never be accepted (stale week, schema change). Drop rather than retry forever.
+  if (status === 400 || status === 422) return { done: ids, retryLater: false };
+  return { done: [], retryLater: true };
+}
 
+export async function uploadModelUpdates(items: OutboxItem[]): Promise<UploadResult> {
+  const batch = items.filter((i) => i.kind === 'federated_update').slice(0, 5);
+  if (!TRIGGER_ENDPOINT || batch.length === 0) return { done: [], retryLater: false };
+  const status = await post('/v1/model-updates', { updates: batch.map((u) => u.payload as FederatedUpdate) });
+  const ids = batch.map((u) => u.id);
+  if (status === 202) return { done: ids, retryLater: false };
+  if (status === 409) return { done: ids, retryLater: false, modelStale: true }; // computed against an old model
+  if (status === 400 || status === 422) return { done: ids, retryLater: false };
+  return { done: [], retryLater: true }; // 429, 503 (round full), network
+}
+
+export async function fetchModel(): Promise<{ model: RiskModel; dp: DpConfig } | null> {
+  if (!TRIGGER_ENDPOINT) return null;
   try {
-    const res = await fetch(`${TRIGGER_ENDPOINT}/v1/triggers`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${INGEST_KEY}` },
-      body: JSON.stringify({ triggers: triggers.map((t) => t.payload as NudgeTrigger) }),
-    });
-    if (res.status === 202) return { done: triggers.map((t) => t.id), retryLater: false };
-    // 400/422: this batch will never be accepted (stale week, schema change). Drop rather than retry forever.
-    if (res.status === 400 || res.status === 422) return { done: triggers.map((t) => t.id), retryLater: false };
-    return { done: [], retryLater: true };
+    const res = await fetch(`${TRIGGER_ENDPOINT}/v1/model`, { headers, cache: 'no-store' });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { version?: unknown; weights?: unknown; dp?: unknown };
+    const model = { version: body.version, weights: body.weights };
+    if (!isValidModel(model)) return null;
+    return { model, dp: safeDpPolicy(body.dp) };
   } catch {
-    return { done: [], retryLater: true };
+    return null;
   }
 }

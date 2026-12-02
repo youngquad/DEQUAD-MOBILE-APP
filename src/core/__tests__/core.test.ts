@@ -208,3 +208,41 @@ describe('risk bands', () => {
     expect(riskBand(0.7)).toBe('elevated');
   });
 });
+
+describe('robust round aggregation', () => {
+  it('trimmed mean ignores a minority of extreme values', async () => {
+    const { trimmedMean } = await import('../federated');
+    const honest = Array.from({ length: 18 }, () => [1, -1]);
+    const poisoned = [[1000, 1000], [-1000, -1000]];
+    expect(trimmedMean([...honest, ...poisoned], 0.1)).toEqual([1, -1]);
+  });
+
+  it('produces a candidate one version ahead, and refuses oversized steps', async () => {
+    const { aggregateRound, DEFAULT_ROUND } = await import('../federated');
+    const small = Array.from({ length: 50 }, () => [0.1, 0, 0, 0, -0.2, 0, 0]);
+    const ok = aggregateRound(DEFAULT_MODEL, small);
+    expect(ok.ok && ok.model.version).toBe(2);
+    expect(ok.ok && ok.model.weights[4]).toBeCloseTo(DEFAULT_MODEL.weights[4] + 0.1);
+    const huge = Array.from({ length: 50 }, () => [5, 5, 5, 5, 5, 5, 5]);
+    const bad = aggregateRound(DEFAULT_MODEL, huge, DEFAULT_ROUND);
+    expect(bad.ok).toBe(false);
+  });
+
+  it('validates models received from the server', async () => {
+    const { isValidModel } = await import('../federated');
+    expect(isValidModel(DEFAULT_MODEL)).toBe(true);
+    expect(isValidModel({ version: 2, weights: [1, 2] })).toBe(false);
+    expect(isValidModel({ version: 2, weights: [0, 0, 0, 0, 0, 0, Infinity] })).toBe(false);
+    expect(isValidModel({ version: 0, weights: DEFAULT_MODEL.weights })).toBe(false);
+  });
+
+  it('honest updates fit inside the plausibility bound', async () => {
+    const { clientUpdate, maxPlausibleNorm, l2, DEFAULT_DP } = await import('../federated');
+    const rng = mulberry32(11);
+    const bound = maxPlausibleNorm(DEFAULT_DP);
+    for (let i = 0; i < 2000; i++) {
+      const u = clientUpdate(DEFAULT_MODEL, [{ x: [1, 4, 4, 4, 4, 4, 4], y: 0 }], rng)!;
+      expect(l2(u.delta)).toBeLessThan(bound);
+    }
+  });
+});

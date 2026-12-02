@@ -3,6 +3,7 @@ import { createApp, isoWeekMonday, windowWeeks } from '../src/app';
 import type { Config } from '../src/config';
 import { loadConfig } from '../src/config';
 import { openStore } from '../src/db';
+import { openModelStore } from '../src/modelStore';
 import { mulberry32, privatiseTrigger } from '../../src/core/privacy';
 import { isoWeek, addDays } from '../../src/core/time';
 import type { InterventionId, RiskBand, RiskFactor } from '../../src/core/types';
@@ -20,9 +21,10 @@ function setup(over: Partial<Config> = {}) {
     ...over,
   };
   const store = openStore(':memory:');
+  const models = openModelStore(':memory:');
   let client = 'client-1';
-  const app = createApp({ config, store, now: () => NOW, clientKey: () => client });
-  return { app, store, setClient: (c: string) => (client = c) };
+  const app = createApp({ config, store, models, now: () => NOW, clientKey: () => client });
+  return { app, store, models, setClient: (c: string) => (client = c) };
 }
 
 const trigger = (over: Record<string, unknown> = {}) => ({

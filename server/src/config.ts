@@ -19,6 +19,19 @@ export interface Config {
   trustProxy: boolean;
   /** Browser origins allowed to call the API (only needed for web builds/dashboards; native apps ignore CORS). */
   corsOrigins: string[];
+  /** Keys allowed to promote or reject model candidates (also allowed to read). Empty = promotion disabled. */
+  adminKeys: string[];
+  /** Federated learning: updates needed to run a round. */
+  roundSize: number;
+  /** DP parameters clients must use. Updates claiming other values are rejected. */
+  flClipNorm: number;
+  flNoiseMultiplier: number;
+  flLearningRate: number;
+  /** Fraction trimmed from each end, per coordinate, in the robust mean. */
+  flTrim: number;
+  flMaxStepNorm: number;
+  /** Stop accepting updates for a version once this many are waiting (e.g. while a candidate awaits review). */
+  flMaxPending: number;
 }
 
 const list = (v: string | undefined) =>
@@ -33,9 +46,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (ingestKeys.length === 0 || staffKeys.length === 0) {
     throw new Error('INGEST_KEYS and STAFF_KEYS must both be set (comma-separated bearer tokens).');
   }
-  if (ingestKeys.some((k) => staffKeys.includes(k))) {
-    throw new Error('An ingest key must never also be a staff key.');
+  const adminKeys = list(env.ADMIN_KEYS);
+  if (ingestKeys.some((k) => staffKeys.includes(k) || adminKeys.includes(k))) {
+    throw new Error('An ingest key must never also be a staff or admin key.');
   }
+  const roundSize = Number(env.FL_ROUND_SIZE ?? 100);
   return {
     port: Number(env.PORT ?? 8787),
     dbPath: env.DB_PATH ?? './data/triggers.db',
@@ -48,5 +63,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     rateLimitPerMinute: Number(env.RATE_LIMIT_PER_MINUTE ?? 30),
     trustProxy: env.TRUST_PROXY === 'true',
     corsOrigins: list(env.CORS_ORIGINS),
+    adminKeys,
+    roundSize,
+    flClipNorm: Number(env.FL_CLIP_NORM ?? 1),
+    flNoiseMultiplier: Number(env.FL_NOISE_MULTIPLIER ?? 1),
+    flLearningRate: Number(env.FL_LEARNING_RATE ?? 0.5),
+    flTrim: Number(env.FL_TRIM ?? 0.1),
+    flMaxStepNorm: Number(env.FL_MAX_STEP_NORM ?? 1),
+    flMaxPending: Number(env.FL_MAX_PENDING ?? roundSize * 5),
   };
 }

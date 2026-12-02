@@ -90,6 +90,7 @@ async function start() {
   $('signout').hidden = false;
   $('min-reports').textContent = String(minReports);
 
+  loadModel();
   const sel = $('cohort');
   sel.replaceChildren(...cohorts.map((c) => el('option', { value: c }, c)));
   if (cohorts.length === 0) {
@@ -446,6 +447,105 @@ function renderBars(kind, estimates, labels) {
       ),
     ),
   );
+}
+
+// ---------------------------------------------------------------- shared model panel
+const WEIGHT_LABELS = [
+  'Baseline (intercept)',
+  'Submission timing',
+  'Time with peers',
+  'Contacting many services',
+  'Wellbeing check-ins',
+  'Study time',
+  'Changes lasting > 1 week',
+];
+
+async function loadModel() {
+  let m;
+  try {
+    m = await api('/v1/model/status');
+  } catch {
+    return;
+  }
+  const pending = m.pendingUpdates;
+  const progress = el('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(m.roundSize), 'aria-valuenow': String(pending) }, el('span'));
+  progress.firstChild.style.width = `${Math.min(100, (pending / m.roundSize) * 100)}%`;
+  const tile = (label, value, detail, extra) =>
+    el('div', { class: 'tile' }, el('div', { class: 'label' }, label), el('div', { class: 'value' }, value), el('div', { class: 'detail' }, detail), ...(extra ? [extra] : []));
+  $('model-tiles').replaceChildren(
+    tile('Version on phones', `v${m.active.version}`, m.active.parentVersion ? `released from ${m.active.clients} updates` : 'initial hand-set weights'),
+    tile(
+      'Updates towards next round',
+      `${pending} / ${m.roundSize}`,
+      m.candidate ? 'paused until the candidate is reviewed' : 'a candidate is built automatically when full',
+      progress,
+    ),
+    tile('Privacy per update', `ε ≈ ${m.privacy.indicativeEpsilonPerUpdate}`, `noise ×${m.privacy.noiseMultiplier}, clip ${m.privacy.clipNorm} (indicative)`),
+  );
+
+  const c = m.candidate;
+  $('candidate').hidden = !c;
+  if (c) {
+    $('candidate-meta').textContent = `v${c.version}, built from ${c.clients} updates to v${c.parentVersion}. Total change (step size): ${c.stepNorm.toFixed(3)}.`;
+    $('candidate-table').replaceChildren(
+      el(
+        'table',
+        {},
+        el('caption', {}, 'How much each signal counts towards a flag'),
+        el('thead', {}, el('tr', {}, el('th', {}, 'Signal'), el('th', { class: 'num' }, `Now (v${m.active.version})`), el('th', { class: 'num' }, `Candidate (v${c.version})`), el('th', { class: 'num' }, 'Change'))),
+        el(
+          'tbody',
+          {},
+          ...c.weights.map((w, i) => {
+            const d = w - m.active.weights[i];
+            return el(
+              'tr',
+              {},
+              el('td', {}, WEIGHT_LABELS[i] ?? `Weight ${i}`),
+              el('td', { class: 'num' }, m.active.weights[i].toFixed(3)),
+              el('td', { class: 'num' }, w.toFixed(3)),
+              el('td', { class: `num ${Math.abs(d) < 0.0005 ? '' : d > 0 ? 'up' : 'down'}` }, Math.abs(d).toFixed(3)),
+            );
+          }),
+        ),
+      ),
+    );
+    $('promote').disabled = !m.promotionEnabled;
+    $('reject').disabled = !m.promotionEnabled;
+    $('decision-msg').textContent = m.promotionEnabled ? '' : 'Approval is disabled on this server (no admin keys configured).';
+    $('promote').onclick = () => decide(c.version, 'promote');
+    $('reject').onclick = () => decide(c.version, 'reject');
+  }
+
+  $('model-history').replaceChildren(
+    el(
+      'table',
+      {},
+      el('thead', {}, el('tr', {}, el('th', {}, 'Version'), el('th', {}, 'Status'), el('th', { class: 'num' }, 'Updates'), el('th', {}, 'Created'), el('th', {}, 'Note'))),
+      el(
+        'tbody',
+        {},
+        ...m.history.map((h) =>
+          el('tr', {}, el('td', {}, `v${h.version}`), el('td', {}, h.status), el('td', { class: 'num' }, h.clients == null ? '–' : String(h.clients)), el('td', {}, h.createdOn), el('td', {}, h.note ?? '')),
+        ),
+      ),
+    ),
+  );
+  $('model-privacy').textContent = m.privacy.note;
+}
+
+async function decide(version, action) {
+  const verb = action === 'promote' ? 'Release' : 'Reject';
+  if (!window.confirm(`${verb} model v${version}? ${action === 'promote' ? 'Phones will start using it at their next sync.' : ''}`)) return;
+  // Not via api(): a staff key gets 401 here, which must not sign the user out.
+  const res = await fetch(`/v1/model/candidates/${version}/${action}`, { method: 'POST', headers: { authorization: `Bearer ${state.key}` } });
+  if (res.ok) {
+    $('decision-msg').textContent = '';
+    await loadModel();
+  } else {
+    $('decision-msg').textContent =
+      res.status === 401 ? 'Your key can view the model but not approve it. An admin key is needed.' : `Could not ${action} (HTTP ${res.status}).`;
+  }
 }
 
 // ---------------------------------------------------------------- tooltip & table toggles

@@ -6,7 +6,7 @@
 import { chooseIntervention, type BanditContext, type BanditState } from './bandit';
 import { driftSeries, type DriftScores } from './drift';
 import { weeklySeries } from './features';
-import { clientUpdate, type LabelledExample } from './federated';
+import { clientUpdate, DEFAULT_DP, type DpConfig, type LabelledExample } from './federated';
 import { privatiseTrigger, type Rng } from './privacy';
 import {
   explain,
@@ -51,6 +51,8 @@ export interface EngineInput {
   lastOffered: Partial<Record<InterventionId, string>>;
   /** Total local-DP budget per weekly trigger. */
   epsilon?: number;
+  /** DP policy for model updates (from the server, never weaker than DEFAULT_DP). */
+  dp?: DpConfig;
 }
 
 export interface Assessment {
@@ -141,7 +143,7 @@ export function assess(input: EngineInput, now: Date, rng: Rng): Assessment {
       : null;
 
   const federatedUpdate = input.consent.federatedLearning
-    ? clientUpdate(input.model, labelledExamples(series, drifts, input.events), rng)
+    ? clientUpdate(input.model, labelledExamples(series, drifts, input.events), rng, input.dp ?? DEFAULT_DP)
     : null;
 
   return {

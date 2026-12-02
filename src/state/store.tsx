@@ -15,7 +15,8 @@ import { mulberry32 } from '../core/privacy';
 import { DEFAULT_MODEL, type RiskModel } from '../core/risk';
 import { simulateStudent } from '../core/simulate';
 import { addDays } from '../core/time';
-import { uploadTriggers } from './upload';
+import { fetchModel, TRIGGER_ENDPOINT, uploadModelUpdates, uploadTriggers, type UploadResult } from './upload';
+import { DEFAULT_DP, type DpConfig } from '../core/federated';
 import {
   EMPTY_PERSONA,
   type FederatedUpdate,
@@ -54,6 +55,10 @@ export interface AppState {
   pending: PendingOutcome | null;
   outbox: OutboxItem[];
   lastAssessedWeek: string | null;
+  /** DP policy for model updates (server-provided, never weaker than the built-in default). */
+  dp: DpConfig;
+  /** Highest model version this device has already contributed an update for (one update per version). */
+  flContributedVersion: number;
 }
 
 const INITIAL: AppState = {
@@ -69,6 +74,8 @@ const INITIAL: AppState = {
   pending: null,
   outbox: [],
   lastAssessedWeek: null,
+  dp: DEFAULT_DP,
+  flContributedVersion: 0,
 };
 
 type Action =
@@ -84,6 +91,7 @@ type Action =
   | { type: 'queue'; items: OutboxItem[]; week: string }
   | { type: 'clearOutbox' }
   | { type: 'removeFromOutbox'; ids: string[] }
+  | { type: 'setModel'; model: RiskModel; dp: DpConfig }
   | { type: 'wipe' };
 
 function reducer(s: AppState, a: Action): AppState {
@@ -132,11 +140,23 @@ function reducer(s: AppState, a: Action): AppState {
         pending: null,
       };
     case 'queue': {
-      // There is no federated-learning server yet, so keep only the newest few model updates.
-      const outbox = [...s.outbox, ...a.items];
-      const fl = outbox.filter((o) => o.kind === 'federated_update');
-      const dropFl = new Set(fl.slice(0, Math.max(0, fl.length - 4)).map((o) => o.id));
-      return { ...s, outbox: outbox.filter((o) => !dropFl.has(o.id)), lastAssessedWeek: a.week };
+      // At most one model update per model version from each device, so no
+      // single student can weigh more than once in a federated round.
+      const fresh = a.items.filter(
+        (o) => o.kind !== 'federated_update' || (o.payload as FederatedUpdate).modelVersion > s.flContributedVersion,
+      );
+      const contributed = fresh
+        .filter((o) => o.kind === 'federated_update')
+        .reduce((v, o) => Math.max(v, (o.payload as FederatedUpdate).modelVersion), s.flContributedVersion);
+      return { ...s, outbox: [...s.outbox, ...fresh], lastAssessedWeek: a.week, flContributedVersion: contributed };
+    }
+    case 'setModel': {
+      if (a.model.version <= s.model.version) return { ...s, dp: a.dp };
+      // Updates computed against the old model would be rejected as stale; drop them.
+      const outbox = s.outbox.filter(
+        (o) => o.kind !== 'federated_update' || (o.payload as FederatedUpdate).modelVersion >= a.model.version,
+      );
+      return { ...s, model: a.model, dp: a.dp, outbox };
     }
     case 'removeFromOutbox':
       return { ...s, outbox: s.outbox.filter((o) => !a.ids.includes(o.id)) };
@@ -228,21 +248,42 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [assessment, state]);
 
-  // Upload consented triggers whenever some are queued. Retries after 5 minutes if offline or rate-limited.
+  // Keep the shared model current: on start, every 6 hours, and whenever the server says ours is stale.
+  const [modelTick, refreshModel] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (!state.hydrated || !TRIGGER_ENDPOINT) return;
+    let cancelled = false;
+    fetchModel().then((r) => {
+      if (r && !cancelled) dispatch({ type: 'setModel', model: r.model, dp: r.dp });
+    });
+    const timer = setInterval(refreshModel, 6 * 3_600_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [state.hydrated, modelTick]);
+
+  // Upload consented payloads whenever some are queued. Retries after 5 minutes if offline or rate-limited.
   const uploading = useRef(false);
   const [retryTick, setRetryTick] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
-    if (!state.hydrated || !state.consent.shareTriggers || uploading.current) return;
-    if (!state.outbox.some((o) => o.kind === 'trigger')) return;
+    if (!state.hydrated || uploading.current) return;
+    const jobs: Promise<UploadResult>[] = [];
+    if (state.consent.shareTriggers && state.outbox.some((o) => o.kind === 'trigger')) jobs.push(uploadTriggers(state.outbox));
+    if (state.consent.federatedLearning && state.outbox.some((o) => o.kind === 'federated_update'))
+      jobs.push(uploadModelUpdates(state.outbox));
+    if (jobs.length === 0) return;
     uploading.current = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    uploadTriggers(state.outbox).then(({ done, retryLater }) => {
+    Promise.all(jobs).then((results) => {
       uploading.current = false;
+      const done = results.flatMap((r) => r.done);
       if (done.length) dispatch({ type: 'removeFromOutbox', ids: done });
-      if (retryLater) timer = setTimeout(setRetryTick, 5 * 60_000);
+      if (results.some((r) => r.modelStale)) refreshModel();
+      if (results.some((r) => r.retryLater)) timer = setTimeout(setRetryTick, 5 * 60_000);
     });
     return () => clearTimeout(timer);
-  }, [state.hydrated, state.consent.shareTriggers, state.outbox, retryTick]);
+  }, [state.hydrated, state.consent.shareTriggers, state.consent.federatedLearning, state.outbox, retryTick]);
 
   const log = useCallback((event: SignalEvent) => dispatch({ type: 'log', event }), []);
 

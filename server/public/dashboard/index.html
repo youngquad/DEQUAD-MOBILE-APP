@@ -100,6 +100,35 @@
           </section>
         </div>
 
+        <section class="card" id="model-card">
+          <div class="card-head">
+            <div>
+              <h2>Shared risk model</h2>
+              <p class="muted">Improved by federated learning: students’ phones send noisy updates, never data. A new version only reaches phones after an admin approves it.</p>
+            </div>
+          </div>
+          <div class="tiles" id="model-tiles"></div>
+          <div id="candidate" hidden>
+            <h3>Candidate awaiting review</h3>
+            <p class="muted" id="candidate-meta"></p>
+            <div class="table-wrap" id="candidate-table"></div>
+            <p class="muted small-note">
+              The server never sees student data, so it can’t test the candidate itself. Before approving, check it against
+              the fairness audit on consented trial data.
+            </p>
+            <div class="actions">
+              <button id="promote">Approve and release</button>
+              <button id="reject" class="ghost">Reject</button>
+              <span id="decision-msg" class="error" role="status"></span>
+            </div>
+          </div>
+          <details>
+            <summary>Version history and privacy settings</summary>
+            <div class="table-wrap" id="model-history"></div>
+            <p class="muted small-note" id="model-privacy"></p>
+          </details>
+        </section>
+
         <section class="card muted small">
           <h2>Reading the breakdowns</h2>
           <p>
