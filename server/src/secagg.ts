@@ -20,18 +20,26 @@ import { DatabaseSync } from 'node:sqlite';
 import { applyMeanUpdate } from '../../src/core/federated';
 import { MODEL_DIM } from '../../src/core/risk';
 import { CLAMP, decode } from '../../src/core/secagg/encoding';
-import { unmaskSum, type RosterEntry, type UnmaskMessage } from '../../src/core/secagg/protocol';
+import { verifyAdvert, verifyCertificate, verifyConsistency } from '../../src/core/secagg/identity';
+import {
+  plainThreshold,
+  signedThreshold,
+  unmaskSum,
+  type RosterEntry,
+  type UnmaskMessage,
+} from '../../src/core/secagg/protocol';
 import type { Config } from './config';
 import { recordRoundResult } from './federated';
 import type { ModelStore } from './modelStore';
 
-export type Phase = 'advertise' | 'share' | 'masked' | 'unmask' | 'done' | 'failed';
-const OPEN_PHASES: Phase[] = ['advertise', 'share', 'masked', 'unmask'];
-const ORDER: Phase[] = ['advertise', 'share', 'masked', 'unmask', 'done'];
+export type Phase = 'advertise' | 'share' | 'masked' | 'consistency' | 'unmask' | 'done' | 'failed';
+const OPEN_PHASES: Phase[] = ['advertise', 'share', 'masked', 'consistency', 'unmask'];
+const ORDER: Phase[] = ['advertise', 'share', 'masked', 'consistency', 'unmask', 'done'];
 
 /** nonce (12) + plaintext (from, to, s share 32, b share 32) + tag (16), hex. */
 export const SHARE_CT_HEX_LENGTH = 2 * (12 + 2 + 64 + 16);
 const HEX32 = /^[0-9a-f]{64}$/;
+const HEX64 = /^[0-9a-f]{128}$/;
 
 export interface Reply {
   status: 200 | 201 | 400 | 404 | 409 | 410 | 422 | 425;
@@ -47,6 +55,7 @@ interface RoundRow {
   id: string;
   model_version: number;
   phase: Phase;
+  signed: number;
   threshold: number | null;
   deadline: number;
   note: string | null;
@@ -60,6 +69,10 @@ interface ClientRow {
   idx: number;
   c_pk: string;
   s_pk: string;
+  /** Signed rounds: the advert as sent (certificate + signature), relayed to peers so they can verify it. */
+  advert: string | null;
+  device_pk: string | null;
+  consistency_sig: string | null;
   shared: number;
   masked: string | null;
   unmask: string | null;
@@ -74,6 +87,8 @@ export interface SecAggCoordinator {
   inbox(roundId: string, token: string): Reply;
   submitMasked(roundId: string, token: string, body: unknown): Reply;
   survivors(roundId: string, token: string): Reply;
+  submitConsistency(roundId: string, token: string, body: unknown): Reply;
+  consistencyProof(roundId: string, token: string): Reply;
   submitUnmask(roundId: string, token: string, body: unknown): Reply;
   status(): { recent: Record<string, unknown>[]; [key: string]: unknown };
   close(): void;
@@ -107,7 +122,8 @@ export function openSecAgg(
       deadline       INTEGER NOT NULL,
       note           TEXT,
       result_version INTEGER,
-      u1 INTEGER, u2 INTEGER, u3 INTEGER, responders INTEGER
+      u1 INTEGER, u2 INTEGER, u3 INTEGER, responders INTEGER,
+      signed         INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS secagg_clients (
       round_id   TEXT NOT NULL,
@@ -118,6 +134,9 @@ export function openSecAgg(
       shared     INTEGER NOT NULL DEFAULT 0,
       masked     TEXT,
       unmask     TEXT,
+      advert     TEXT,
+      device_pk  TEXT,
+      consistency_sig TEXT,
       PRIMARY KEY (round_id, idx)
     );
     CREATE TABLE IF NOT EXISTS secagg_shares (
@@ -129,28 +148,41 @@ export function openSecAgg(
     );
   `);
 
+  // Databases created before signed rounds existed: add the new columns.
+  for (const [table, col, type] of [
+    ['secagg_rounds', 'signed', 'INTEGER NOT NULL DEFAULT 0'],
+    ['secagg_clients', 'advert', 'TEXT'],
+    ['secagg_clients', 'device_pk', 'TEXT'],
+    ['secagg_clients', 'consistency_sig', 'TEXT'],
+  ]) {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
+  }
+  const signedMode = !!config.secaggAuthorityKey;
+
   const q = {
     round: db.prepare('SELECT * FROM secagg_rounds WHERE id = ?'),
     openRound: db.prepare(
-      `SELECT * FROM secagg_rounds WHERE phase IN ('advertise','share','masked','unmask') ORDER BY rowid DESC LIMIT 1`,
+      `SELECT * FROM secagg_rounds WHERE phase IN ('advertise','share','masked','consistency','unmask') ORDER BY rowid DESC LIMIT 1`,
     ),
     recent: db.prepare('SELECT * FROM secagg_rounds ORDER BY rowid DESC LIMIT ?'),
     insertRound: db.prepare(
-      `INSERT INTO secagg_rounds (id, model_version, phase, deadline) VALUES (?, ?, 'advertise', ?)`,
+      `INSERT INTO secagg_rounds (id, model_version, phase, deadline, signed) VALUES (?, ?, 'advertise', ?, ?)`,
     ),
     setPhase: db.prepare('UPDATE secagg_rounds SET phase = ?, deadline = ?, threshold = COALESCE(?, threshold) WHERE id = ?'),
     finish: db.prepare(
       'UPDATE secagg_rounds SET phase = ?, note = ?, result_version = ?, u1 = ?, u2 = ?, u3 = ?, responders = ? WHERE id = ?',
     ),
-    clients: db.prepare('SELECT idx, c_pk, s_pk, shared, masked, unmask FROM secagg_clients WHERE round_id = ? ORDER BY idx'),
+    clients: db.prepare('SELECT idx, c_pk, s_pk, shared, masked, unmask, advert, device_pk, consistency_sig FROM secagg_clients WHERE round_id = ? ORDER BY idx'),
     clientByToken: db.prepare(
-      'SELECT idx, c_pk, s_pk, shared, masked, unmask FROM secagg_clients WHERE round_id = ? AND token_hash = ?',
+      'SELECT idx, c_pk, s_pk, shared, masked, unmask, advert, device_pk, consistency_sig FROM secagg_clients WHERE round_id = ? AND token_hash = ?',
     ),
     insertClient: db.prepare(
-      'INSERT INTO secagg_clients (round_id, idx, token_hash, c_pk, s_pk) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO secagg_clients (round_id, idx, token_hash, c_pk, s_pk, advert, device_pk) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ),
     setShared: db.prepare('UPDATE secagg_clients SET shared = 1 WHERE round_id = ? AND idx = ?'),
     setMasked: db.prepare('UPDATE secagg_clients SET masked = ? WHERE round_id = ? AND idx = ?'),
+    setConsistency: db.prepare('UPDATE secagg_clients SET consistency_sig = ? WHERE round_id = ? AND idx = ?'),
     setUnmask: db.prepare('UPDATE secagg_clients SET unmask = ? WHERE round_id = ? AND idx = ?'),
     insertShare: db.prepare('INSERT INTO secagg_shares (round_id, from_idx, to_idx, ct) VALUES (?, ?, ?, ?)'),
     inbox: db.prepare(
@@ -180,8 +212,9 @@ export function openSecAgg(
     const all = clientsOf(id);
     const u2 = all.filter((c) => c.shared);
     const u3 = u2.filter((c) => c.masked !== null);
-    const responders = u3.filter((c) => c.unmask !== null);
-    return { all, u2, u3, responders };
+    const signers = u3.filter((c) => c.consistency_sig !== null);
+    const responders = (getRound(id)?.signed ? signers : u3).filter((c) => c.unmask !== null);
+    return { all, u2, u3, signers, responders };
   };
 
   /** End a round and delete everything it held except the counts. */
@@ -252,7 +285,8 @@ export function openSecAgg(
           close(r, 'failed', `Only ${s.all.length} devices joined (minimum ${config.secaggMinClients})`);
           continue;
         }
-        q.setPhase.run('share', next, Math.floor(s.all.length / 2) + 1, r.id);
+        const t1 = r.signed ? signedThreshold(s.all.length) : plainThreshold(s.all.length);
+        q.setPhase.run('share', next, t1, r.id);
       } else if (r.phase === 'share') {
         if (s.u2.length < s.all.length && !expired) return r;
         if (s.u2.length < t) close(r, 'failed', `Too many devices left before sharing keys (${s.u2.length} < ${t})`);
@@ -260,9 +294,14 @@ export function openSecAgg(
       } else if (r.phase === 'masked') {
         if (s.u3.length < s.u2.length && !expired) return r;
         if (s.u3.length < t) close(r, 'failed', `Too many devices left before sending updates (${s.u3.length} < ${t})`);
+        else q.setPhase.run(r.signed ? 'consistency' : 'unmask', next, null, r.id);
+      } else if (r.phase === 'consistency') {
+        if (s.signers.length < s.u3.length && !expired) return r;
+        if (s.signers.length < t)
+          close(r, 'failed', `Too few devices confirmed the survivor list (${s.signers.length} < ${t})`);
         else q.setPhase.run('unmask', next, null, r.id);
       } else if (r.phase === 'unmask') {
-        if (s.responders.length < s.u3.length && !expired) return r;
+        if (s.responders.length < (r.signed ? s.signers : s.u3).length && !expired) return r;
         if (s.responders.length < t) close(r, 'failed', `Too few devices helped unmask (${s.responders.length} < ${t})`);
         else complete(r);
       }
@@ -293,7 +332,7 @@ export function openSecAgg(
       if (!open) {
         if (models.candidate()) return ok({ round: null, reason: 'a candidate model is awaiting review' });
         const id = randomUUID();
-        q.insertRound.run(id, models.active().version, nowMs() + phaseMs);
+        q.insertRound.run(id, models.active().version, nowMs() + phaseMs, signedMode ? 1 : 0);
         open = getRound(id)!;
       }
       return ok({
@@ -302,6 +341,7 @@ export function openSecAgg(
           phase: open.phase,
           modelVersion: open.model_version,
           dim: MODEL_DIM,
+          signed: !!open.signed,
           secondsLeft: Math.max(0, Math.round((open.deadline - nowMs()) / 1000)),
         },
       });
@@ -311,20 +351,32 @@ export function openSecAgg(
       const r = advance(roundId);
       if (!r) return err(404, 'no such round');
       if (r.phase !== 'advertise') return err(410, 'round is no longer accepting devices', { phase: r.phase });
-      if (!exactKeys(body, ['cPk', 'sPk'])) return err(422, 'body must be exactly { cPk, sPk }');
-      const { cPk, sPk } = body as { cPk: unknown; sPk: unknown };
+      const fields = r.signed ? ['cPk', 'sPk', 'cert', 'sig'] : ['cPk', 'sPk'];
+      if (!exactKeys(body, fields)) return err(422, `body must be exactly { ${fields.join(', ')} }`);
+      const { cPk, sPk, cert, sig } = body as { cPk: unknown; sPk: unknown; cert?: unknown; sig?: unknown };
       if (typeof cPk !== 'string' || typeof sPk !== 'string' || !HEX32.test(cPk) || !HEX32.test(sPk) || cPk === sPk)
         return err(422, 'cPk and sPk must be distinct 32-byte hex keys');
+      let devicePk: string | null = null;
+      if (r.signed) {
+        // Checked here only to turn junk away early; every phone checks the roster again itself.
+        if (!exactKeys(cert, ['v', 'devicePk', 'notAfter', 'sig']) || !verifyCertificate(cert, config.secaggAuthorityKey!, deps.now()))
+          return err(422, 'a valid device certificate is required');
+        devicePk = cert.devicePk;
+        if (!verifyAdvert(devicePk, sig, roundId, cPk, sPk)) return err(422, 'advert signature is invalid');
+      }
       const token = randomBytes(24).toString('base64url');
       const res = tx(() => {
         const all = clientsOf(roundId);
         if (all.length >= config.roundSize) return null;
         if (all.some((c) => [c.c_pk, c.s_pk].some((k) => k === cPk || k === sPk))) return 'dup' as const;
+        if (devicePk && all.some((c) => c.device_pk === devicePk)) return 'dupDevice' as const;
         const index = all.length + 1;
-        q.insertClient.run(roundId, index, hashToken(token), cPk, sPk);
+        const advert = r.signed ? JSON.stringify({ cert: (body as { cert: unknown }).cert, sig }) : null;
+        q.insertClient.run(roundId, index, hashToken(token), cPk, sPk, advert, devicePk);
         return index;
       });
       if (res === 'dup') return err(409, 'keys already used in this round');
+      if (res === 'dupDevice') return err(409, 'this device has already joined this round');
       if (res === null) return err(410, 'round is full', { phase: 'share' });
       advance(roundId); // the round may now be full
       return ok({ index: res, token }, 201);
@@ -336,7 +388,12 @@ export function openSecAgg(
       if (before(c.r, 'share')) return tooEarly(c.r);
       return ok({
         threshold: c.r.threshold,
-        clients: clientsOf(roundId).map((x) => ({ index: x.idx, cPk: x.c_pk, sPk: x.s_pk })),
+        clients: clientsOf(roundId).map((x) => ({
+          index: x.idx,
+          cPk: x.c_pk,
+          sPk: x.s_pk,
+          ...(x.advert ? (JSON.parse(x.advert) as object) : {}),
+        })),
       });
     },
 
@@ -402,9 +459,39 @@ export function openSecAgg(
     survivors(roundId, token) {
       const c = forClient(roundId, token);
       if (c.error) return c.error;
-      if (before(c.r, 'unmask')) return tooEarly(c.r);
+      if (before(c.r, c.r.signed ? 'consistency' : 'unmask')) return tooEarly(c.r);
       if (c.me.masked === null) return err(410, 'you did not send an update in time');
       return ok({ u3: sets(roundId).u3.map((x) => x.idx) });
+    },
+
+    submitConsistency(roundId, token, body) {
+      const c = forClient(roundId, token);
+      if (c.error) return c.error;
+      if (!c.r.signed) return err(404, 'this round is not signed');
+      if (c.r.phase !== 'consistency')
+        return before(c.r, 'consistency') ? tooEarly(c.r) : err(410, 'the consistency check has closed', { phase: c.r.phase });
+      if (c.me.masked === null) return err(410, 'you did not send an update in time');
+      if (c.me.consistency_sig !== null) return err(409, 'already submitted');
+      const sig = (body as { sig?: unknown })?.sig;
+      const u3 = sets(roundId).u3.map((x) => x.idx);
+      if (!exactKeys(body, ['sig']) || typeof sig !== 'string' || !HEX64.test(sig) || !verifyConsistency(c.me.device_pk!, sig, roundId, u3))
+        return err(422, 'signature does not match the survivor list');
+      q.setConsistency.run(sig, roundId, c.me.idx);
+      advance(roundId);
+      return ok({ accepted: true }, 201);
+    },
+
+    consistencyProof(roundId, token) {
+      const c = forClient(roundId, token);
+      if (c.error) return c.error;
+      if (!c.r.signed) return err(404, 'this round is not signed');
+      if (before(c.r, 'unmask')) return tooEarly(c.r);
+      if (c.me.consistency_sig === null) return err(410, 'you did not confirm the survivor list in time');
+      const s = sets(roundId);
+      return ok({
+        u3: s.u3.map((x) => x.idx),
+        signatures: s.signers.map((x) => ({ index: x.idx, sig: x.consistency_sig! })),
+      });
     },
 
     submitUnmask(roundId, token, body) {
@@ -413,6 +500,7 @@ export function openSecAgg(
       if (c.r.phase !== 'unmask') return before(c.r, 'unmask') ? tooEarly(c.r) : err(410, 'unmasking has closed');
       if (c.me.masked === null) return err(410, 'you did not send an update in time');
       if (c.me.unmask !== null) return err(409, 'already submitted');
+      if (c.r.signed && c.me.consistency_sig === null) return err(410, 'you did not confirm the survivor list in time');
       const s = sets(roundId);
       const u3 = s.u3.map((x) => x.idx);
       const dropped = s.u2.map((x) => x.idx).filter((i) => !u3.includes(i));
@@ -444,6 +532,7 @@ export function openSecAgg(
                 joined: s.all.length,
                 sharedKeys: s.u2.length,
                 sentUpdates: s.u3.length,
+                confirmed: live.signed ? s.signers.length : null,
                 helpedUnmask: s.responders.length,
                 threshold: live.threshold,
                 secondsLeft: Math.max(0, Math.round((live.deadline - nowMs()) / 1000)),
@@ -464,6 +553,7 @@ export function openSecAgg(
         }));
       return {
         mode: config.flMode,
+        signed: signedMode,
         minClients: config.secaggMinClients,
         maxClients: config.roundSize,
         phaseSeconds: config.secaggPhaseSeconds,

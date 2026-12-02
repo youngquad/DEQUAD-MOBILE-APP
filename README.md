@@ -23,7 +23,7 @@ ten weeks of a student whose routine starts to drift.
 
 | Proposal differentiator | Where | What it does |
 |---|---|---|
-| **Privacy-preserving edge AI** | `src/core/privacy.ts`, `src/core/federated.ts` | Weekly triggers go through k-ary randomised response (local differential privacy, ε split across fields). Null fields are randomised too, so "nothing to report" can't be told apart from a real report. The model learns through DP-FedAvg-style updates: clipped and Gaussian-noised gradients. Example counts are bucketed, and the server skips rounds with fewer than 20 clients. Optional secure aggregation (`src/core/secagg/`) means the server only sees each round's total, never one phone's update. The secure RNG comes from `expo-crypto`. |
+| **Privacy-preserving edge AI** | `src/core/privacy.ts`, `src/core/federated.ts` | Weekly triggers go through k-ary randomised response (local differential privacy, ε split across fields). Null fields are randomised too, so "nothing to report" can't be told apart from a real report. The model learns through DP-FedAvg-style updates: clipped and Gaussian-noised gradients. Example counts are bucketed, and the server skips rounds with fewer than 20 clients. Optional secure aggregation (`src/core/secagg/`) means the server only sees each round's total, never one phone's update. With signed rounds (device certificates from a separate enrolment authority, plus a consistency check), that holds even if the server lies. The secure RNG comes from `expo-crypto`. |
 | **Micro-behavioural signals** | `src/core/features.ts`, `src/core/drift.ts` | Submission-timing lead, peer-collaboration volume, help-seeking fragmentation (distinct services), self-reported mood, and study time. Each is scored as *adverse drift from the student's own baseline* (EWMA with a variance correction), not against cohort norms. |
 | **Closed-loop Next Best Action** | `src/core/bandit.ts` | A contextual Thompson-sampling bandit over five supportive interventions, learning from "did it help?" feedback. Safety gates: tutor contact needs both consent and an elevated band, and every intervention has a cool-down. |
 | **Bias auditing** | `src/core/fairness.ts`, `src/core/__tests__/simulation.test.ts` | Per-group FPR/TPR parity, with ratio thresholds *and* a two-proportion significance test. Small groups are suppressed. Declared personas widen what counts as "normal" (`personaTolerance`). |
@@ -69,8 +69,8 @@ disengage mid-term. The run compares fixed cohort-wide thresholds (a "legacy das
   LTI/xAPI with consent.
 - No authentication, encrypted storage for the main local data (only secure-aggregation round secrets are
   encrypted today, with a key in `expo-secure-store`; consider SQLCipher), notifications, or accessibility audit.
-- Secure aggregation is the honest-but-curious protocol and has not had a security review (see
-  `server/README.md`).
+- Secure aggregation has an honest-but-curious mode and a signed, malicious-server mode with a separate
+  enrolment authority. Neither has had a security review (see `server/README.md`).
 - On web, `Alert` dialogs (for example "When was it due?" and the delete confirmation) don't appear. These are
   native-first flows.
 - The model weights and population priors are hand-set placeholders until trained on trial data.
@@ -82,7 +82,7 @@ src/
   app/                 Expo Router screens (onboarding, tabs: Today, My patterns, Support, Privacy)
   core/                Pure TypeScript engine – no React, fully unit-tested
     __tests__/         Unit tests + feasibility simulation
-  core/secagg/         Secure aggregation: Shamir, X25519/ChaCha20 (@noble), protocol, phone session
+  core/secagg/         Secure aggregation: Shamir, X25519/ChaCha20/Ed25519 (@noble), protocol, device certificates, phone session
   state/store.tsx      On-device state (AsyncStorage), weekly assessment, outbox
   state/secaggClient.ts  Encrypted round storage (expo-secure-store key) and networking for secure rounds
   ui/                  Components and student-facing copy

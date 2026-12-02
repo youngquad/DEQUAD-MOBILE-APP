@@ -1,12 +1,23 @@
-import React from 'react';
-import { Alert, Text } from 'react-native';
+import React, { useState } from 'react';
+import { Alert, StyleSheet, Text, TextInput } from 'react-native';
 import type { Consent } from '../../core/engine';
 import { useStore } from '../../state/store';
-import { TRIGGER_ENDPOINT } from '../../state/upload';
+import { AUTHORITY_PK, TRIGGER_ENDPOINT } from '../../state/upload';
 import { Body, Button, Card, colors, H2, Screen, Subtitle, Title, ToggleRow } from '../../ui/components';
 
 export default function Privacy() {
-  const { state, dispatch, loadDemoData, secaggStatus } = useStore();
+  const { state, dispatch, loadDemoData, secaggStatus, identity, enrol, wipeAll } = useStore();
+  const [code, setCode] = useState('');
+  const [enrolMsg, setEnrolMsg] = useState<string | null>(null);
+  const [enrolling, setEnrolling] = useState(false);
+  const submitCode = async () => {
+    setEnrolling(true);
+    setEnrolMsg(null);
+    const r = await enrol(code);
+    setEnrolling(false);
+    if (r.ok) setCode('');
+    else setEnrolMsg(r.error);
+  };
   const set = (k: keyof Consent) => (v: boolean) => dispatch({ type: 'setConsent', consent: { ...state.consent, [k]: v } });
 
   return (
@@ -86,6 +97,47 @@ export default function Privacy() {
         ) : null}
       </Card>
 
+      {AUTHORITY_PK && state.consent.federatedLearning ? (
+        <Card>
+          <H2>Device certificate</H2>
+          {identity ? (
+            <>
+              <Body>This phone is enrolled until {identity.cert.notAfter}.</Body>
+              <Body muted>
+                Phones check each other’s certificates and signatures. That stops the university’s server, on its own, from
+                faking other phones or telling phones different stories to uncover your update.
+              </Body>
+            </>
+          ) : (
+            <>
+              <Body>
+                To help improve the shared model, enrol this phone with the one-time code from your university. Each code
+                works once.
+              </Body>
+              <TextInput
+                accessibilityLabel="Enrolment code"
+                placeholder="XXXX-XXXX-XXXX"
+                autoCapitalize="characters"
+                autoCorrect={false}
+                value={code}
+                onChangeText={setCode}
+                style={styles.input}
+              />
+              <Button
+                label={enrolling ? 'Enrolling…' : 'Enrol this phone'}
+                onPress={submitCode}
+                disabled={enrolling || !code.trim()}
+              />
+              {enrolMsg ? (
+                <Text accessibilityRole="alert" style={styles.error}>
+                  {enrolMsg}
+                </Text>
+              ) : null}
+            </>
+          )}
+        </Card>
+      ) : null}
+
       <Card>
         <H2>Your data</H2>
         <Button label="Reload demo data" variant="secondary" onPress={loadDemoData} />
@@ -95,7 +147,7 @@ export default function Privacy() {
           onPress={() =>
             Alert.alert('Delete everything?', 'This removes all your data and settings from this phone.', [
               { text: 'Cancel', style: 'cancel' },
-              { text: 'Delete', style: 'destructive', onPress: () => dispatch({ type: 'wipe' }) },
+              { text: 'Delete', style: 'destructive', onPress: wipeAll },
             ])
           }
         />
@@ -103,3 +155,18 @@ export default function Privacy() {
     </Screen>
   );
 }
+
+const styles = StyleSheet.create({
+  input: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 16,
+    letterSpacing: 1,
+    color: colors.text,
+    backgroundColor: colors.card,
+  },
+  error: { color: colors.care, fontSize: 14 },
+});

@@ -14,6 +14,14 @@
  *   4. unmask      for each peer that sent y, reveal its b share; for each peer that
  *                  dropped out after step 2, reveal its s_sk share. Never both.
  *
+ * Signed mode (malicious server): pass `policy.authorityPk`. Then every advert
+ * must carry a device certificate from the enrolment authority and a signature
+ * over the round's keys, the threshold must exceed 2n/3, and before step 4
+ * each client signs the survivor set U3 (`consistencyCheck`) and only unmasks
+ * once it holds valid signatures from at least `threshold` roster members on
+ * the SAME U3. A server that tells different clients different survivor sets,
+ * or invents participants, can then no longer obtain both shares of anyone.
+ *
  * All wire formats are JSON-friendly (hex strings, numbers). State is a plain
  * object so the phone can persist it between phases.
  */
@@ -31,12 +39,24 @@ import {
   type RandomBytes,
 } from './crypto';
 import { addInto, encode } from './encoding';
+import {
+  signAdvert,
+  signConsistency,
+  verifyAdvert,
+  verifyCertificate,
+  verifyConsistency,
+  type DeviceCertificate,
+  type DeviceIdentity,
+} from './identity';
 
 // ---- Wire formats ----------------------------------------------------------
 
 export interface AdvertiseMessage {
   cPk: string;
   sPk: string;
+  /** Signed mode only: the device certificate and its signature over (roundId, cPk, sPk). */
+  cert?: DeviceCertificate;
+  sig?: string;
 }
 export interface RosterEntry extends AdvertiseMessage {
   index: number;
@@ -56,6 +76,14 @@ export interface Inbox {
 export interface MaskedInputMessage {
   masked: number[];
 }
+export interface ConsistencyMessage {
+  /** Signature over (roundId, U3). */
+  sig: string;
+}
+export interface ConsistencyProof {
+  u3: number[];
+  signatures: { index: number; sig: string }[];
+}
 export interface UnmaskMessage {
   /** Shares of the self-mask seed b of clients that sent a masked input. */
   bShares: { of: number; share: string }[];
@@ -71,7 +99,11 @@ export interface ClientState {
   index: number | null;
   cSk: string;
   sSk: string;
-  phase: 'advertised' | 'shared' | 'masked' | 'unmasked';
+  phase: 'advertised' | 'shared' | 'masked' | 'checked' | 'unmasked';
+  /** Signed mode: the roster was authenticated and a consistency check is required before unmasking. */
+  signed?: boolean;
+  /** Signed mode: the one survivor set this client has signed. */
+  checkedFor?: number[];
   threshold?: number;
   roster?: RosterEntry[];
   u2?: number[];
@@ -86,9 +118,17 @@ export interface ClientState {
 export interface ClientPolicy {
   /** Refuse rounds smaller than this: a sum over very few people protects nobody. */
   minClients: number;
+  /** Enrolment authority's Ed25519 public key (hex). Set it to require signed rounds (malicious-server model). */
+  authorityPk?: string;
+  /** Clock for certificate expiry checks. */
+  now?: Date;
 }
 
 export const DEFAULT_CLIENT_POLICY: ClientPolicy = { minClients: 10 };
+
+/** Signed mode needs t > 2n/3 so two different survivor stories can't both collect t signatures. */
+export const signedThreshold = (n: number) => Math.floor((2 * n) / 3) + 1;
+export const plainThreshold = (n: number) => Math.floor(n / 2) + 1;
 
 const sortedUnique = (xs: number[]) => [...new Set(xs)].sort((a, b) => a - b);
 const sameSet = (a: number[], b: number[]) => {
@@ -98,7 +138,7 @@ const sameSet = (a: number[], b: number[]) => {
 };
 
 /** Step 1. Generate this round's key pairs. Send `message`; store `state` (it holds secrets). */
-export function advertise(roundId: string, dim: number, randomBytes: RandomBytes) {
+export function advertise(roundId: string, dim: number, randomBytes: RandomBytes, identity?: DeviceIdentity) {
   const c = keyPair(randomBytes);
   const s = keyPair(randomBytes);
   const state: ClientState = {
@@ -110,6 +150,10 @@ export function advertise(roundId: string, dim: number, randomBytes: RandomBytes
     phase: 'advertised',
   };
   const message: AdvertiseMessage = { cPk: bytesToHex(c.publicKey), sPk: bytesToHex(s.publicKey) };
+  if (identity) {
+    message.cert = identity.cert;
+    message.sig = signAdvert(identity.secretKey, roundId, message.cPk, message.sPk);
+  }
   return { state, message };
 }
 
@@ -137,6 +181,18 @@ export function shareKeys(
   // t > n/2 stops the server from completing a round with only a minority, and means
   // a coalition of fewer than half the clients cannot reconstruct anyone's secrets.
   if (!Number.isInteger(t) || t <= n / 2 || t > n) throw new Error('unsafe threshold');
+  const signed = !!policy.authorityPk;
+  if (signed) {
+    if (t < signedThreshold(n)) throw new Error('unsafe threshold for a signed round');
+    const now = policy.now ?? new Date();
+    for (const c of roster.clients) {
+      if (!verifyCertificate(c.cert, policy.authorityPk!, now)) throw new Error(`participant ${c.index} has no valid certificate`);
+      if (!verifyAdvert(c.cert.devicePk, c.sig, state.roundId, c.cPk, c.sPk))
+        throw new Error(`participant ${c.index} did not sign its keys`);
+    }
+    const devices = roster.clients.map((c) => c.cert!.devicePk);
+    if (new Set(devices).size !== n) throw new Error('a device appears twice in the roster');
+  }
   const indices = roster.clients.map((c) => c.index);
   if (new Set(indices).size !== n || indices.some((i) => !Number.isInteger(i) || i < 1 || i > MAX_SHARES))
     throw new Error('invalid roster indices');
@@ -169,6 +225,7 @@ export function shareKeys(
     state: {
       ...state,
       phase: 'shared',
+      signed,
       threshold: t,
       roster: roster.clients,
       held: [mine!],
@@ -222,18 +279,56 @@ export function maskedInput(
   return { state: { ...rest, phase: 'masked', u2, held }, message: { masked: Array.from(y) } };
 }
 
-/** Step 4. Reveal b shares for survivors and s shares for dropouts. Never both for the same client. */
-export function unmask(state: ClientState, u3In: number[]): { state: ClientState; message: UnmaskMessage } {
-  if (!state.u2 || !state.held || !state.threshold) throw new Error('not ready to unmask');
+function checkSurvivors(state: ClientState, u3In: number[]) {
   const u3 = sortedUnique(u3In);
   if (u3.length !== u3In.length) throw new Error('duplicate clients in U3');
+  if (!u3.every((i) => state.u2!.includes(i))) throw new Error('U3 is not a subset of U2');
+  if (!u3.includes(state.index!)) throw new Error('I am not in U3');
+  if (u3.length < state.threshold!) throw new Error('too few survivors');
+  return u3;
+}
+
+/** Signed mode, step 3½. Sign the survivor set. A client signs exactly one U3 per round. */
+export function consistencyCheck(
+  state: ClientState,
+  u3In: number[],
+  identity: DeviceIdentity,
+): { state: ClientState; message: ConsistencyMessage } {
+  if (!state.signed || !state.u2 || !state.threshold) throw new Error('not a signed round');
+  const u3 = checkSurvivors(state, u3In);
+  if (state.phase === 'checked' || state.phase === 'unmasked') {
+    if (!sameSet(state.checkedFor ?? [], u3)) throw new Error('already signed a different U3');
+  } else if (state.phase !== 'masked') throw new Error('not ready for the consistency check');
+  const sig = signConsistency(identity.secretKey, state.roundId, u3);
+  const next: ClientState = state.phase === 'unmasked' ? state : { ...state, phase: 'checked', checkedFor: u3 };
+  return { state: next, message: { sig } };
+}
+
+/** Step 4. Reveal b shares for survivors and s shares for dropouts. Never both for the same client. */
+export function unmask(
+  state: ClientState,
+  u3In: number[],
+  proof?: ConsistencyProof,
+): { state: ClientState; message: UnmaskMessage } {
+  if (!state.u2 || !state.held || !state.threshold) throw new Error('not ready to unmask');
+  const u3 = checkSurvivors(state, u3In);
+  if (state.signed) {
+    // Only unmask for the U3 we signed, and only once enough peers have signed the very same U3.
+    if (state.phase !== 'checked' && state.phase !== 'unmasked') throw new Error('consistency check required first');
+    if (!sameSet(state.checkedFor ?? [], u3)) throw new Error('U3 differs from the one I signed');
+    if (!proof || !sameSet(proof.u3, u3)) throw new Error('missing consistency proof');
+    const signers = new Set<number>();
+    for (const { index, sig } of proof.signatures) {
+      const peer = state.roster!.find((c) => c.index === index);
+      if (!peer?.cert || !u3.includes(index) || signers.has(index)) continue;
+      if (verifyConsistency(peer.cert.devicePk, sig, state.roundId, u3)) signers.add(index);
+    }
+    if (signers.size < state.threshold) throw new Error('not enough peers confirmed the same survivor set');
+  }
   if (state.phase === 'unmasked') {
     // A retry is fine (the response may have been lost); a different survivor set is an attack.
     if (!state.revealedFor || !sameSet(state.revealedFor, u3)) throw new Error('already unmasked for a different U3');
-  } else if (state.phase !== 'masked') throw new Error('not ready to unmask');
-  if (!u3.every((i) => state.u2!.includes(i))) throw new Error('U3 is not a subset of U2');
-  if (!u3.includes(state.index!)) throw new Error('I am not in U3');
-  if (u3.length < state.threshold) throw new Error('too few survivors');
+  } else if (state.phase !== (state.signed ? 'checked' : 'masked')) throw new Error('not ready to unmask');
 
   const message: UnmaskMessage = { bShares: [], sShares: [] };
   for (const h of state.held) {

@@ -45,3 +45,7 @@ server/data/
 *.db
 *.db-wal
 *.db-shm
+
+# Enrolment authority secret keys: never commit
+authority/
+*.key

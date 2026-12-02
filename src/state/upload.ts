@@ -5,6 +5,8 @@
  * Configure at build time:
  *   EXPO_PUBLIC_TRIGGER_ENDPOINT=https://dequad.example.ac.uk
  *   EXPO_PUBLIC_INGEST_KEY=...
+ *   EXPO_PUBLIC_SECAGG_AUTHORITY_KEY=...   (optional: signed secure aggregation)
+ *   EXPO_PUBLIC_ENROL_ENDPOINT=https://enrol.dequad.example.ac.uk
  * The ingest key ships inside the app, so treat it as an anti-spam token, not
  * a secret. It can submit data and fetch the model; it can never read aggregates.
  */
@@ -15,6 +17,13 @@ import type { OutboxItem } from './store';
 
 export const TRIGGER_ENDPOINT = process.env.EXPO_PUBLIC_TRIGGER_ENDPOINT?.replace(/\/+$/, '') || null;
 export const INGEST_KEY = process.env.EXPO_PUBLIC_INGEST_KEY ?? '';
+/**
+ * Pinned public key of the enrolment authority. When set, the app runs the
+ * malicious-server version of secure aggregation and NEVER sends a plain update,
+ * whatever the server says (so a compromised server can't downgrade it).
+ */
+export const AUTHORITY_PK = process.env.EXPO_PUBLIC_SECAGG_AUTHORITY_KEY?.trim().toLowerCase() || null;
+export const ENROL_ENDPOINT = process.env.EXPO_PUBLIC_ENROL_ENDPOINT?.replace(/\/+$/, '') || null;
 
 const headers = { 'content-type': 'application/json', authorization: `Bearer ${INGEST_KEY}` };
 

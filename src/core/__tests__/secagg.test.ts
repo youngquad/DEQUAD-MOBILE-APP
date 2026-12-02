@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { combine, split } from '../secagg/shamir';
+import { combine, split, type Share } from '../secagg/shamir';
+import { aadFor, open } from '../secagg/crypto';
+import {
+  consistencyCheck,
+  plainThreshold,
+  signedThreshold,
+  type ConsistencyProof,
+} from '../secagg/protocol';
+import { issueCertificate, signingKeyPair, verifyCertificate, type DeviceIdentity } from '../secagg/identity';
+import { agree, hexToBytes, prg } from '../secagg/crypto';
+import { combine as shamirCombine } from '../secagg/shamir';
+import { addInto } from '../secagg/encoding';
+
 import { decode, encode, CLAMP } from '../secagg/encoding';
 import {
   advertise,
@@ -160,5 +172,213 @@ describe('secure aggregation round', () => {
     expect(() =>
       maskedInput(sa.state, { u2: [1, 2, 3], shares: [{ from: 2, ct: ctTo(sb.message, 1) }, { from: 3, ct: ctTo(sc.message, 2) }] }, input),
     ).toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Malicious server: attacks that work on the honest-but-curious protocol, and
+// are stopped by signed rounds.
+// ---------------------------------------------------------------------------
+
+const authority = signingKeyPair(rb);
+const NOW = new Date('2026-12-02T12:00:00Z');
+const enrol = (notAfter = '2027-01-31'): DeviceIdentity => {
+  const k = signingKeyPair(rb);
+  return { secretKey: k.secretKey, cert: issueCertificate(authority.secretKey, k.publicKey, notAfter) };
+};
+const signedPolicy = { minClients: 3, authorityPk: authority.publicKey, now: NOW };
+
+interface Phone {
+  idx: number;
+  state: ClientState;
+  input: number[];
+  id?: DeviceIdentity;
+}
+
+/** Phases 1–3 for n phones (no dropouts). Returns the phones holding their masked inputs. */
+function upToMasked(n: number, signed: boolean) {
+  const roundId = `round-${signed ? 's' : 'u'}-${Math.random()}`;
+  const phones: Phone[] = [];
+  const roster: RosterEntry[] = [];
+  for (let i = 1; i <= n; i++) {
+    const id = signed ? enrol() : undefined;
+    const a = advertise(roundId, DIM, rb, id);
+    a.state.index = i;
+    phones.push({ idx: i, state: a.state, input: Array.from({ length: DIM }, (_, j) => (i + j) / 10), id });
+    roster.push({ index: i, ...a.message });
+  }
+  const threshold = signed ? signedThreshold(n) : plainThreshold(n);
+  const sent = new Map<number, ShareKeysMessage>();
+  for (const p of phones) {
+    const r = shareKeys(p.state, { threshold, clients: roster }, rb, signed ? signedPolicy : policy);
+    p.state = r.state;
+    sent.set(p.idx, r.message);
+  }
+  const u2 = phones.map((p) => p.idx);
+  const masked = new Map<number, number[]>();
+  for (const p of phones) {
+    const inbox = {
+      u2,
+      shares: u2.filter((f) => f !== p.idx).map((from) => ({ from, ct: sent.get(from)!.shares.find((s) => s.to === p.idx)!.ct })),
+    };
+    const m = maskedInput(p.state, inbox, p.input);
+    p.state = m.state;
+    masked.set(p.idx, m.message.masked);
+  }
+  return { roundId, phones, roster, threshold, u2, masked };
+}
+
+describe('device certificates', () => {
+  it('verify only with the pinned authority, before expiry, unmodified', () => {
+    const id = enrol('2026-12-31');
+    expect(verifyCertificate(id.cert, authority.publicKey, NOW)).toBe(true);
+    expect(verifyCertificate(id.cert, authority.publicKey, new Date('2027-01-01'))).toBe(false);
+    expect(verifyCertificate(id.cert, signingKeyPair(rb).publicKey, NOW)).toBe(false);
+    expect(verifyCertificate({ ...id.cert, notAfter: '2030-01-01' }, authority.publicKey, NOW)).toBe(false);
+  });
+});
+
+describe('signed rounds', () => {
+  it('complete normally and recover the exact sum', () => {
+    const { roundId, phones, roster, threshold, u2, masked } = upToMasked(9, true);
+    const sigs = phones.map((p) => {
+      const c = consistencyCheck(p.state, u2, p.id!);
+      p.state = c.state;
+      return { index: p.idx, sig: c.message.sig };
+    });
+    const proof: ConsistencyProof = { u3: u2, signatures: sigs };
+    const responses = new Map(phones.map((p) => [p.idx, unmask(p.state, u2, proof).message]));
+    const sum = decode(unmaskSum({ roundId, dim: DIM, threshold, roster, u2, u3: u2, masked, responses }));
+    const expected = Array.from({ length: DIM }, (_, j) => phones.reduce((s, p) => s + p.input[j], 0));
+    sum.forEach((x, j) => expect(x).toBeCloseTo(expected[j], 3));
+  });
+
+  it('refuse rosters with uncertified, unsigned, replayed or duplicated devices, or a threshold ≤ 2n/3', () => {
+    const roundId = 'r-roster';
+    const ids = Array.from({ length: 6 }, () => enrol());
+    const ads = ids.map((id, i) => {
+      const a = advertise(roundId, DIM, rb, id);
+      a.state.index = i + 1;
+      return a;
+    });
+    const clients = ads.map((a, i) => ({ index: i + 1, ...a.message }));
+    const me = ads[0].state;
+    const ok = { threshold: signedThreshold(6), clients };
+    expect(() => shareKeys(me, ok, rb, signedPolicy)).not.toThrow();
+    expect(() => shareKeys(me, { ...ok, threshold: plainThreshold(6) }, rb, signedPolicy)).toThrow(/threshold/);
+    // A participant the server invented, certified by its own key.
+    const fakeAuthority = signingKeyPair(rb);
+    const fk = signingKeyPair(rb);
+    const fakeCert = issueCertificate(fakeAuthority.secretKey, fk.publicKey, '2027-01-31');
+    const fake = advertise(roundId, DIM, rb, { secretKey: fk.secretKey, cert: fakeCert }).message;
+    expect(() => shareKeys(me, { ...ok, clients: [...clients.slice(0, 5), { index: 6, ...fake }] }, rb, signedPolicy)).toThrow(/certificate/);
+    // A real device's advert from another round, replayed.
+    const old = advertise('another-round', DIM, rb, ids[5]).message;
+    expect(() => shareKeys(me, { ...ok, clients: [...clients.slice(0, 5), { index: 6, ...old }] }, rb, signedPolicy)).toThrow(/sign/);
+    // The same device twice (one student, two seats).
+    const twice = advertise(roundId, DIM, rb, ids[1]).message;
+    expect(() => shareKeys(me, { ...ok, clients: [...clients.slice(0, 5), { index: 6, ...twice }] }, rb, signedPolicy)).toThrow(/twice/);
+  });
+
+  it('a phone signs only one survivor set and will not unmask without enough matching signatures', () => {
+    const { phones, u2 } = upToMasked(6, true);
+    const p = phones[0];
+    const c = consistencyCheck(p.state, u2, p.id!);
+    expect(() => consistencyCheck(c.state, u2.slice(0, 5), p.id!)).toThrow(/different U3/);
+    const few = { u3: u2, signatures: [{ index: 1, sig: c.message.sig }] };
+    expect(() => unmask(c.state, u2, few)).toThrow(/not enough/);
+    expect(() => unmask(p.state, u2)).toThrow(/consistency check/);
+  });
+});
+
+describe('attacks by a malicious server', () => {
+  it('key substitution: unsigned phones leak their inputs; signed phones refuse the roster', () => {
+    // The server shows phone 1 a roster in which every OTHER phone's keys are the server's own.
+    const n = 6;
+    const roundId = 'mitm';
+    const victim = advertise(roundId, DIM, rb);
+    victim.state.index = 1;
+    const server = Array.from({ length: n - 1 }, () => advertise(roundId, DIM, rb));
+    const clients = [{ index: 1, ...victim.message }, ...server.map((s, k) => ({ index: k + 2, ...s.message }))];
+    const t = plainThreshold(n);
+    const shared = shareKeys(victim.state, { threshold: t, clients }, rb, policy);
+    // The server decrypts every share the victim "sent to its peers" and rebuilds both of the victim's secrets.
+    const sShares = [], bShares = [];
+    for (const { to, ct } of shared.message.shares) {
+      const key = agree(hexToBytes(server[to - 2].state.cSk), hexToBytes(victim.message.cPk), roundId, 'enc');
+      const p = open(key, hexToBytes(ct), aadFor(roundId));
+      sShares.push({ x: to, y: p.subarray(2, 34) });
+      bShares.push({ x: to, y: p.subarray(34, 66) });
+    }
+    const inbox = { u2: clients.map((c) => c.index), shares: [] as { from: number; ct: string }[] };
+    for (const s of server) {
+      // The fake peers send the victim valid shares so it carries on.
+      const r = shareKeys({ ...s.state, index: clients.find((c) => c.cPk === s.message.cPk)!.index }, { threshold: t, clients }, rb, policy);
+      inbox.shares.push({ from: r.state.index!, ct: r.message.shares.find((x) => x.to === 1)!.ct });
+    }
+    const secret = [0.3, -1.2, 0.7, 0, 2, -0.5, 1.1];
+    const y = Uint32Array.from(maskedInput(shared.state, inbox, secret).message.masked);
+    const sSk = shamirCombine(sShares.slice(0, t));
+    addInto(y, prg(shamirCombine(bShares.slice(0, t)), DIM), -1);
+    for (const c of clients.slice(1)) addInto(y, prg(agree(sSk, hexToBytes(c.sPk), roundId, 'mask'), DIM), -1);
+    decode(y).forEach((v, j) => expect(v).toBeCloseTo(secret[j], 3)); // the victim's update, exposed
+
+    // Signed: the substituted keys carry no valid signature from a certified device.
+    const id = enrol();
+    const v2 = advertise(roundId, DIM, rb, id);
+    v2.state.index = 1;
+    const fakeRoster = { threshold: signedThreshold(n), clients: [{ index: 1, ...v2.message }, ...clients.slice(1)] };
+    expect(() => shareKeys(v2.state, fakeRoster, rb, signedPolicy)).toThrow(/certificate/);
+  });
+
+  /**
+   * Two stories, with 2 of 9 phones colluding with the server: phones {1,2,3} are told the target (9) dropped
+   * out, so they reveal shares of its masking secret; phones {4,5,6} are told it survived, so they reveal shares
+   * of its self mask. With the colluders' shares that is enough of both to strip the target's masks.
+   */
+  function twoStories(signed: boolean) {
+    const { roundId, phones, roster, threshold, u2, masked } = upToMasked(9, signed);
+    const target = 9;
+    const corrupt = phones.filter((p) => p.idx === 7 || p.idx === 8);
+    const told = (p: Phone) => (p.idx <= 3 ? u2.filter((i) => i !== target) : u2);
+    const sShares: Share[] = [], bShares: Share[] = [];
+    for (const c of corrupt) {
+      const h = c.state.held!.find((x) => x.of === target)!;
+      sShares.push({ x: c.idx, y: hexToBytes(h.s) });
+      bShares.push({ x: c.idx, y: hexToBytes(h.b) });
+    }
+    const honest = phones.filter((p) => p.idx <= 6);
+    const sigsFor = new Map<string, { index: number; sig: string }[]>();
+    if (signed) {
+      // Every phone signs the story it was told; the colluders sign both.
+      for (const p of phones) {
+        const stories = corrupt.includes(p) ? [u2, u2.filter((i) => i !== target)] : [told(p)];
+        for (const u3 of stories) {
+          const key = u3.join(',');
+          sigsFor.set(key, [...(sigsFor.get(key) ?? []), { index: p.idx, sig: consistencyCheck(p.state, u3, p.id!).message.sig }]);
+        }
+      }
+    }
+    for (const p of honest) {
+      const u3 = told(p);
+      let state = p.state;
+      if (signed) state = consistencyCheck(state, u3, p.id!).state;
+      const msg = unmask(state, u3, signed ? { u3, signatures: sigsFor.get(u3.join(','))! } : undefined).message;
+      const s = msg.sShares.find((x) => x.of === target);
+      const b = msg.bShares.find((x) => x.of === target);
+      if (s) sShares.push({ x: p.idx, y: hexToBytes(s.share) });
+      if (b) bShares.push({ x: p.idx, y: hexToBytes(b.share) });
+    }
+    const y = Uint32Array.from(masked.get(target)!);
+    addInto(y, prg(shamirCombine(bShares.slice(0, threshold)), DIM), -1);
+    const sSk = shamirCombine(sShares.slice(0, threshold));
+    for (const r of roster) if (r.index !== target) addInto(y, prg(agree(sSk, hexToBytes(r.sPk), roundId, 'mask'), DIM), target < r.index ? -1 : 1);
+    return { recovered: decode(y), truth: phones[target - 1].input };
+  }
+
+  it('two stories: unsigned rounds leak one phone’s update; signed rounds refuse to unmask', () => {
+    const { recovered, truth } = twoStories(false);
+    recovered.forEach((v, j) => expect(v).toBeCloseTo(truth[j], 3));
+    expect(() => twoStories(true)).toThrow(/not enough peers confirmed/);
   });
 });

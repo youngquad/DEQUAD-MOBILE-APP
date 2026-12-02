@@ -34,7 +34,7 @@ export function mountSecAgg(
 
   app.use(`${base}/*`, ingest, opts.rateLimit);
   app.get(`${base}/round`, (c) => send(c, secagg.current()));
-  app.post(`${base}/rounds/:id/advertise`, limit(1), async (c) => send(c, secagg.advertise(c.req.param('id'), await json(c))));
+  app.post(`${base}/rounds/:id/advertise`, limit(2), async (c) => send(c, secagg.advertise(c.req.param('id'), await json(c))));
   app.get(`${base}/rounds/:id/roster`, (c) => send(c, secagg.roster(c.req.param('id'), token(c))));
   app.post(`${base}/rounds/:id/shares`, limit(64), async (c) =>
     send(c, secagg.submitShares(c.req.param('id'), token(c), await json(c))),
@@ -44,6 +44,10 @@ export function mountSecAgg(
     send(c, secagg.submitMasked(c.req.param('id'), token(c), await json(c))),
   );
   app.get(`${base}/rounds/:id/survivors`, (c) => send(c, secagg.survivors(c.req.param('id'), token(c))));
+  app.post(`${base}/rounds/:id/consistency`, limit(1), async (c) =>
+    send(c, secagg.submitConsistency(c.req.param('id'), token(c), await json(c))),
+  );
+  app.get(`${base}/rounds/:id/consistency`, (c) => send(c, secagg.consistencyProof(c.req.param('id'), token(c))));
   app.post(`${base}/rounds/:id/unmask`, limit(32), async (c) =>
     send(c, secagg.submitUnmask(c.req.param('id'), token(c), await json(c))),
   );

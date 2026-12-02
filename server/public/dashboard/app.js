@@ -464,6 +464,7 @@ const PHASE_LABELS = {
   advertise: 'Phones joining',
   share: 'Exchanging keys',
   masked: 'Collecting masked updates',
+  consistency: 'Phones confirming who is left',
   unmask: 'Unmasking the total',
 };
 
@@ -477,7 +478,8 @@ function secureRoundTile(agg, candidate, tile, progressBar) {
     advertise: [cur.joined, agg.maxClients],
     share: [cur.sharedKeys, cur.joined],
     masked: [cur.sentUpdates, cur.sharedKeys],
-    unmask: [cur.helpedUnmask, cur.sentUpdates],
+    consistency: [cur.confirmed, cur.sentUpdates],
+    unmask: [cur.helpedUnmask, agg.signed ? cur.confirmed : cur.sentUpdates],
   }[cur.phase];
   const mins = Math.ceil(cur.secondsLeft / 60);
   return tile(
@@ -498,7 +500,7 @@ function renderSecureRounds(agg) {
     el(
       'table',
       {},
-      el('caption', {}, 'Phones taking part at each step. A round needs more than half of the phones that joined to stay to the end.'),
+      el('caption', {}, `Phones taking part at each step. A round needs more than ${agg.signed ? 'two-thirds' : 'half'} of the phones that joined to stay to the end.`),
       el(
         'thead',
         {},
@@ -553,7 +555,9 @@ async function loadModel() {
       'How updates are combined',
       secure ? 'Secure sum' : 'Robust mean',
       secure
-        ? 'secure aggregation: the server only sees each round’s total, never one phone’s update'
+        ? agg.signed
+          ? 'signed: phones check each other’s certificates, so this server can’t fake participants to see one phone’s update'
+          : 'secure aggregation: the server only sees each round’s total, never one phone’s update'
         : 'the server sees each noised update and trims outliers',
     ),
   );

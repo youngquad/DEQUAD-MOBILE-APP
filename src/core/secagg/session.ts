@@ -12,14 +12,17 @@
  */
 import type { FederatedUpdate } from '../types';
 import type { RandomBytes } from './crypto';
+import type { DeviceIdentity } from './identity';
 import {
   advertise,
+  consistencyCheck,
   maskedInput,
   shareKeys,
   unmask,
   DEFAULT_CLIENT_POLICY,
   type ClientPolicy,
   type ClientState,
+  type ConsistencyProof,
 } from './protocol';
 
 export interface HttpResult {
@@ -67,6 +70,8 @@ export async function step(
   update: FederatedUpdate,
   randomBytes: RandomBytes,
   policy: ClientPolicy = DEFAULT_CLIENT_POLICY,
+  /** Required when `policy.authorityPk` is set (signed rounds). */
+  identity?: DeviceIdentity,
 ): Promise<StepResult> {
   /** This round is over for us without a result; try a fresh round later (a failed round reveals nothing). */
   const restart = (status: string): StepResult =>
@@ -94,14 +99,18 @@ export async function step(
     const r = await http.get('/v1/secagg/round');
     if (!r || r.status !== 200) return goOn(session, WAIT.retry, 'Server unreachable; will retry');
     const round = r.body?.round as
-      | { id: string; phase: string; modelVersion: number; dim: number; secondsLeft: number }
+      | { id: string; phase: string; modelVersion: number; dim: number; signed?: boolean; secondsLeft: number }
       | null;
     if (!round) return goOn(session, WAIT.idle, 'No round open right now');
     if (round.modelVersion > update.modelVersion) return { kind: 'stale', status: 'A newer model is available' };
     if (round.modelVersion < update.modelVersion) return goOn(session, WAIT.idle, 'Waiting for the server to catch up');
     if (round.dim !== update.delta.length) return { kind: 'drop', status: 'Model shape mismatch' };
+    // A phone built for the malicious-server model never accepts a downgrade to unsigned rounds.
+    if (policy.authorityPk && !round.signed) return goOn(session, WAIT.idle, 'Waiting for a signed round');
+    if (round.signed && !policy.authorityPk) return goOn(session, WAIT.idle, 'This app version can’t join signed rounds');
+    if (round.signed && !identity) return goOn(session, WAIT.idle, 'Enrol this device to take part');
     if (round.phase !== 'advertise') return goOn(session, WAIT.retry, 'A round is in progress; waiting for the next one');
-    const a = advertise(round.id, round.dim, randomBytes);
+    const a = advertise(round.id, round.dim, randomBytes, round.signed ? identity : undefined);
     const j = await http.post(`/v1/secagg/rounds/${round.id}/advertise`, a.message);
     if (!j || j.status !== 201) return goOn(session, WAIT.retry, 'Could not join; will retry');
     a.state.index = j.body.index;
@@ -139,7 +148,19 @@ export async function step(
       case 'masked': {
         const r = await fetchPhase('survivors', 'Waiting for other devices’ updates');
         if (r.wait) return r.wait;
+        if (client.signed) {
+          if (!identity) throw new Error('device identity missing');
+          const c = consistencyCheck(client, r.body.u3, identity);
+          return send(c.state, 'consistency', c.message, 'Confirming who is still in the round');
+        }
         const u = unmask(client, r.body.u3);
+        return send(u.state, 'unmask', u.message, 'Helping to unmask the total');
+      }
+      case 'checked': {
+        const r = await fetchPhase('consistency', 'Waiting for other devices to confirm');
+        if (r.wait) return r.wait;
+        const proof = r.body as ConsistencyProof;
+        const u = unmask(client, proof.u3, proof);
         return send(u.state, 'unmask', u.message, 'Helping to unmask the total');
       }
       case 'unmasked':

@@ -45,6 +45,11 @@ export interface Config {
   secaggMinClients: number;
   /** Secure mode: how long each phase waits for devices. */
   secaggPhaseSeconds: number;
+  /**
+   * Enrolment authority's Ed25519 public key (hex). When set, secure rounds are SIGNED (malicious-server model):
+   * every phone needs a device certificate, and phones verify each other rather than trusting this server.
+   */
+  secaggAuthorityKey: string | null;
 }
 
 const list = (v: string | undefined) =>
@@ -73,6 +78,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (secaggMinClients < DEFAULT_CLIENT_POLICY.minClients || secaggMinClients > roundSize)
       throw new Error(`SECAGG_MIN_CLIENTS must be between ${DEFAULT_CLIENT_POLICY.minClients} and FL_ROUND_SIZE.`);
   }
+  if (env.AUTHORITY_SECRET_KEY)
+    throw new Error('AUTHORITY_SECRET_KEY must not be given to this server: run the enrolment authority separately.');
+  const secaggAuthorityKey = env.SECAGG_AUTHORITY_KEY?.trim().toLowerCase() || null;
+  if (secaggAuthorityKey && !/^[0-9a-f]{64}$/.test(secaggAuthorityKey))
+    throw new Error('SECAGG_AUTHORITY_KEY must be a 32-byte hex Ed25519 public key.');
   return {
     port: Number(env.PORT ?? 8787),
     dbPath: env.DB_PATH ?? './data/triggers.db',
@@ -96,5 +106,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     flMode,
     secaggMinClients,
     secaggPhaseSeconds: Number(env.SECAGG_PHASE_SECONDS ?? 300),
+    secaggAuthorityKey,
   };
 }

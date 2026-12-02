@@ -50,7 +50,7 @@ export interface AppDeps {
  * Fixed-window rate limiter held only in memory. Client keys are hashed with
  * a random per-process salt so even a memory dump can't be matched to IPs.
  */
-function rateLimiter(perMinute: number) {
+export function rateLimiter(perMinute: number) {
   const salt = randomBytes(16);
   let window = 0;
   let hits = new Map<string, number>();
@@ -67,7 +67,7 @@ function rateLimiter(perMinute: number) {
   };
 }
 
-const socketAddress = (c: Context) =>
+export const socketAddress = (c: Context) =>
   // @hono/node-server exposes the Node request as env.incoming
   (c.env as { incoming?: { socket?: { remoteAddress?: string } } })?.incoming?.socket?.remoteAddress ?? 'unknown';
 

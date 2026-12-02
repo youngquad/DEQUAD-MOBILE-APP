@@ -8,13 +8,19 @@
     "start": "tsx src/index.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "seed:demo": "tsx scripts/seed-demo.ts"
+    "seed:demo": "tsx scripts/seed-demo.ts",
+    "enrol": "tsx src/enrolment-main.ts",
+    "authority:keygen": "tsx scripts/authority-keygen.ts",
+    "enrol:codes": "tsx scripts/enrol-codes.ts"
   },
   "engines": {
     "node": ">=22.13"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
     "hono": "^4.13.23",
     "tsx": "^4.23.15"
   },

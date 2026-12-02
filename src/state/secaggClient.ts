@@ -14,8 +14,9 @@ import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { bytesToHex, hexToBytes, open, seal } from '../core/secagg/crypto';
+import { signingKeyPair, verifyCertificate, type DeviceCertificate, type DeviceIdentity } from '../core/secagg/identity';
 import type { Http, Session } from '../core/secagg/session';
-import { TRIGGER_ENDPOINT, INGEST_KEY } from './upload';
+import { AUTHORITY_PK, ENROL_ENDPOINT, INGEST_KEY, TRIGGER_ENDPOINT } from './upload';
 
 const KEY_NAME = 'dequad.secagg.key';
 const SESSION_NAME = 'dequad.secagg.session.v1';
@@ -88,3 +89,70 @@ export const http: Http = {
   get: (path, token) => request('GET', path, undefined, token),
   post: (path, body, token) => request('POST', path, body, token),
 };
+
+// ---- Device identity (signed rounds) ---------------------------------------
+//
+// The signing key lives in the keychain/keystore and never leaves the phone. The
+// certificate is public, so plain AsyncStorage is fine. On web the key is kept in
+// memory only, so a reload means enrolling again.
+
+const IDENTITY_KEY = 'dequad.device.signingKey';
+const CERT_KEY = 'dequad.device.cert.v1';
+let memoryIdentityKey: string | null = null;
+
+async function getSigningSecret(): Promise<string | null> {
+  if (Platform.OS === 'web') return memoryIdentityKey;
+  return SecureStore.getItemAsync(IDENTITY_KEY);
+}
+async function setSigningSecret(hex: string) {
+  if (Platform.OS === 'web') memoryIdentityKey = hex;
+  else await SecureStore.setItemAsync(IDENTITY_KEY, hex, { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY });
+}
+
+/** The enrolled identity, if there is one and its certificate is still valid. */
+export async function loadIdentity(now = new Date()): Promise<DeviceIdentity | null> {
+  if (!AUTHORITY_PK) return null;
+  try {
+    const [secretKey, raw] = await Promise.all([getSigningSecret(), AsyncStorage.getItem(CERT_KEY)]);
+    if (!secretKey || !raw) return null;
+    const cert = JSON.parse(raw) as DeviceCertificate;
+    if (!verifyCertificate(cert, AUTHORITY_PK, now)) return null;
+    if (signingKeyPair(() => hexToBytes(secretKey)).publicKey !== cert.devicePk) return null;
+    return { secretKey, cert };
+  } catch {
+    return null;
+  }
+}
+
+export type EnrolResult = { ok: true; identity: DeviceIdentity } | { ok: false; error: string };
+
+/** Create a fresh signing key and have the enrolment authority certify it with a one-time code. */
+export async function enrolDevice(code: string): Promise<EnrolResult> {
+  if (!AUTHORITY_PK || !ENROL_ENDPOINT) return { ok: false, error: 'Enrolment isn’t set up in this version of the app.' };
+  const keys = signingKeyPair(randomBytes);
+  let res: Response;
+  try {
+    res = await fetch(`${ENROL_ENDPOINT}/v1/enrol`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: code.trim(), devicePk: keys.publicKey }),
+    });
+  } catch {
+    return { ok: false, error: 'Couldn’t reach the enrolment service. Check your connection and try again.' };
+  }
+  if (res.status === 403) return { ok: false, error: 'That code isn’t valid or has already been used.' };
+  if (res.status !== 201) return { ok: false, error: 'Enrolment failed. Please try again later.' };
+  const cert = ((await res.json()) as { cert?: unknown }).cert;
+  // Trust the certificate only if the pinned authority signed it, for the key we just made.
+  if (!verifyCertificate(cert, AUTHORITY_PK, new Date()) || cert.devicePk !== keys.publicKey)
+    return { ok: false, error: 'The enrolment service returned an invalid certificate.' };
+  await setSigningSecret(keys.secretKey);
+  await AsyncStorage.setItem(CERT_KEY, JSON.stringify(cert));
+  return { ok: true, identity: { secretKey: keys.secretKey, cert } };
+}
+
+export async function clearIdentity(): Promise<void> {
+  memoryIdentityKey = null;
+  await AsyncStorage.removeItem(CERT_KEY).catch(() => {});
+  if (Platform.OS !== 'web') await SecureStore.deleteItemAsync(IDENTITY_KEY).catch(() => {});
+}

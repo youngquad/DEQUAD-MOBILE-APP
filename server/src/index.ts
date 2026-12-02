@@ -12,7 +12,7 @@ const secagg = openSecAgg(config.dbPath, { config, models, now: () => new Date()
 const app = createApp({ config, store, models, secagg });
 
 const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
-  console.log(`DEQUAD server listening on :${info.port} (federated learning: ${config.flMode} aggregation)`);
+  console.log(`DEQUAD server listening on :${info.port} (federated learning: ${config.flMode}${config.flMode === 'secure' && config.secaggAuthorityKey ? ', signed' : ''} aggregation)`);
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {

@@ -16,8 +16,21 @@ import { DEFAULT_MODEL, type RiskModel } from '../core/risk';
 import { simulateStudent } from '../core/simulate';
 import { addDays } from '../core/time';
 import { newSession, step, type Session } from '../core/secagg/session';
-import { clearSecAgg, http as secaggHttp, loadSession, randomBytes, saveSession } from './secaggClient';
+import type { DeviceIdentity } from '../core/secagg/identity';
+import { DEFAULT_CLIENT_POLICY } from '../core/secagg/protocol';
 import {
+  clearIdentity,
+  clearSecAgg,
+  enrolDevice,
+  http as secaggHttp,
+  loadIdentity,
+  loadSession,
+  randomBytes,
+  saveSession,
+  type EnrolResult,
+} from './secaggClient';
+import {
+  AUTHORITY_PK,
   fetchModel,
   TRIGGER_ENDPOINT,
   uploadModelUpdates,
@@ -194,6 +207,11 @@ interface Ctx {
   loadDemoData: () => void;
   /** Progress of the current secure aggregation round, for the privacy screen. */
   secaggStatus: string | null;
+  /** Signed rounds: this device's certificate, if enrolled. */
+  identity: DeviceIdentity | null;
+  enrol: (code: string) => Promise<EnrolResult>;
+  /** "Delete everything": app data, round secrets and the device identity. */
+  wipeAll: () => void;
 }
 
 const StoreContext = createContext<Ctx | null>(null);
@@ -287,6 +305,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (
       state.consent.federatedLearning &&
       state.aggregation === 'plain' &&
+      !AUTHORITY_PK && // built for signed secure aggregation: never fall back to sending a single update
       state.outbox.some((o) => o.kind === 'federated_update')
     )
       jobs.push(uploadModelUpdates(state.outbox));
@@ -306,6 +325,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   // Secure aggregation: while the app is open, take part in a round with the queued update.
   // Runs are chained so two loops never drive the same session at once.
   const [secaggStatus, setSecaggStatus] = useState<string | null>(null);
+  const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
+  useEffect(() => {
+    loadIdentity().then(setIdentity);
+  }, []);
+  const enrol = useCallback(async (code: string) => {
+    const r = await enrolDevice(code);
+    if (r.ok) setIdentity(r.identity);
+    return r;
+  }, []);
+  const wipeAll = useCallback(() => {
+    clearIdentity().catch(() => {});
+    setIdentity(null);
+    dispatch({ type: 'wipe' });
+  }, []);
+  const policy = useMemo(() => ({ ...DEFAULT_CLIENT_POLICY, authorityPk: AUTHORITY_PK ?? undefined }), []);
   const secaggChain = useRef<Promise<void>>(Promise.resolve());
   const flItem = state.outbox.find((o) => o.kind === 'federated_update');
   const secureActive =
@@ -324,7 +358,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let session: Session | null = await loadSession();
       if (!session || session.outboxId !== item.id) session = newSession(item.id);
       while (!cancelled) {
-        const r = await step(secaggHttp, session, item.payload as FederatedUpdate, randomBytes);
+        const r = await step(secaggHttp, session, item.payload as FederatedUpdate, randomBytes, policy, identity ?? undefined);
         setSecaggStatus(r.status);
         if (r.kind === 'continue') {
           session = r.session;
@@ -348,7 +382,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       clearTimeout(timer);
       wake?.();
     };
-  }, [secureActive, flItem?.id]);
+  }, [secureActive, flItem?.id, identity]);
 
   // Withdrawn consent (or "Delete everything"): forget any round secrets.
   useEffect(() => {
@@ -369,8 +403,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [state.persona]);
 
   const value = useMemo(
-    () => ({ state, assessment, dispatch, log, loadDemoData, secaggStatus }),
-    [state, assessment, log, loadDemoData, secaggStatus],
+    () => ({ state, assessment, dispatch, log, loadDemoData, secaggStatus, identity, enrol, wipeAll }),
+    [state, assessment, log, loadDemoData, secaggStatus, identity, enrol, wipeAll],
   );
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

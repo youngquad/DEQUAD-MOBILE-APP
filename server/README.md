@@ -35,7 +35,9 @@ EXPO_PUBLIC_TRIGGER_ENDPOINT=https://triggers.example.ac.uk EXPO_PUBLIC_INGEST_K
 | `GET /v1/model` | ingest, staff or admin key | Active model `{version, weights, dp, aggregation}` for apps to download. `aggregation` is `plain` or `secure`. |
 | `POST /v1/model-updates` | ingest key | Plain mode only (`410` in secure mode). Body `{ "updates": [FederatedUpdate, …] }`, 1–5 items. `202`, or `409 {activeVersion}` if computed against an old model. |
 | `GET /v1/secagg/round` | ingest key | Secure mode: the round to join, `{round: {id, phase, modelVersion, dim, secondsLeft}}` or `{round: null}`. |
-| `POST /v1/secagg/rounds/:id/advertise` · `GET …/roster` · `POST …/shares` · `GET …/inbox` · `POST …/masked` · `GET …/survivors` · `POST …/unmask` | ingest key + `x-round-token` | The four phases of a secure aggregation round (see below). `425` means "not yet, poll again"; `410` means the round has moved on without you. |
+| `POST /v1/secagg/rounds/:id/advertise` · `GET …/roster` · `POST …/shares` · `GET …/inbox` · `POST …/masked` · `GET …/survivors` · `POST …/unmask` | ingest key + `x-round-token` | The phases of a secure aggregation round (see below). `425` means "not yet, poll again"; `410` means the round has moved on without you. In signed rounds, `advertise` also needs `{cert, sig}`. |
+| `POST /v1/secagg/rounds/:id/consistency` · `GET …/consistency` | ingest key + `x-round-token` | Signed rounds only: submit your signature on the survivor list; fetch everyone's signatures before unmasking. |
+| `POST /v1/enrol` (enrolment authority, separate service) | one-time code | `{code, devicePk}` → `201 {cert}`; `403` if the code is unknown or used. `GET /v1/authority` returns the public key. |
 | `GET /v1/model/status` | staff or admin key | Active model, candidate, updates waiting, version history, privacy settings, and secure-round progress (counts only). |
 | `POST /v1/model/candidates/:v/promote` · `/reject` | admin key | Release or reject the candidate. |
 | `GET /healthz` | none | Liveness check. |
@@ -129,7 +131,9 @@ Measured in `test/federated.test.ts` (synthetic ground truth):
 ## Secure aggregation (`FL_MODE=secure`)
 
 With `FL_MODE=secure` the server **never sees an individual phone's update, only the total for each round**. It
-implements the protocol of Bonawitz et al. (CCS 2017, honest-but-curious version). The shared code is in
+implements the protocol of Bonawitz et al. (CCS 2017), in its honest-but-curious version or, with
+`SECAGG_AUTHORITY_KEY` set, its malicious-server version with signed messages (see "Signed rounds" below). The
+shared code is in
 `src/core/secagg/`, the server coordinator is `src/secagg.ts`, and the app side is `src/state/secaggClient.ts`.
 
 How a round works (each phase waits up to `SECAGG_PHASE_SECONDS`, default 300):
@@ -174,22 +178,100 @@ weaker than plain mode. Closing the gap needs per-update range proofs or a secur
 (R&D, not engineering). That's why secure mode is opt-in and `plain` is the default.
 
 **Threat model and limits:**
-- **Honest-but-curious server.** It is assumed to run the protocol as written. A server that actively lies
-  (for example, telling different phones different survivor sets, or inventing phones) needs the malicious
-  variant of the protocol: signatures on every message plus a consistency round. Not built.
-- **Sybils.** The ingest key ships in the app, so an attacker could join a round with many fake phones. If fake
-  phones are more than half of a round, together with the server they could rebuild a real phone's secrets.
-  Device attestation (as above for triggers) is the fix.
+- **Without signing, the server is trusted to run the protocol honestly.** Two attacks by a server that lies are
+  demonstrated in `src/core/__tests__/secagg.test.ts`, and both recover one phone's exact update:
+  - *key substitution*: show a phone a roster in which every peer's keys are the server's own, then decrypt
+    all of its shares. No colluding phones needed.
+  - *two stories*: with 2 colluding phones out of 9, tell some phones the target dropped out and others that it
+    survived, collecting both kinds of share.
+  Signed rounds (below) stop both.
+- **Sybils.** Without signing, the ingest key ships in the app, so an attacker could join a round with many fake
+  phones. If fake phones are more than half of a round, together with the server they could rebuild a real
+  phone's secrets. Signed rounds limit each enrolment code to one phone per round.
 - **What it does not change.** Each update still carries the same local noise (×1), so the per-update ε shown is
   unchanged and conservative. Secure aggregation would justify **less** noise per phone (distributed DP, where
   the noise in the sum, not each update, gives the guarantee). That changes the privacy budget, so it's a
   decision for the ethics/DPIA process, not a code default.
 - **Prototype cryptography.** The primitives come from the audited `@noble` libraries, but this protocol code
   has not been independently reviewed. Get a security review before using it with real student data.
+- **No protection against a server that just refuses to finish.** A malicious server can always cancel rounds
+  (denial of service). Signing protects privacy, not availability.
 - Cost per phone in a round of 100 (measured): about 20 KB up and 36 KB down, and about 0.25 s of crypto on a
   laptop. Expect a few seconds on a phone (not yet measured on a device). It runs on the JavaScript thread, so it
   may cause a brief stutter; moving it off the UI thread is a to-do. A round is limited to 255 phones (the size
   of the Shamir field).
+
+## Signed rounds (malicious-server model)
+
+Set `SECAGG_AUTHORITY_KEY` on the aggregation server and `EXPO_PUBLIC_SECAGG_AUTHORITY_KEY` in the app build to
+run the malicious-server version of the protocol. Phones then stop trusting the aggregation server about who
+else is in the round:
+
+1. **Device certificates.** Each phone makes a long-term Ed25519 signing key (kept in the keychain) and has it
+   certified once per term by the **enrolment authority** (`npm run enrol`, below). The app pins the authority's
+   public key at build time.
+2. **Signed adverts.** When joining a round, a phone signs its two round keys together with the round ID. Every
+   phone checks every roster entry: a valid, unexpired certificate from the pinned authority, a valid signature
+   for *this* round, and no device appearing twice. A fake or substituted participant fails these checks, and
+   the phone leaves the round.
+3. **Consistency check.** A new phase between "masked update" and "unmask": each phone signs the survivor list
+   U3 it was given, and signs only one per round. It reveals shares only for that same U3, and only after it
+   holds valid signatures on that same list from at least `threshold` roster members.
+4. **Higher threshold.** Signed rounds need more than **two-thirds** of the phones that joined to stay (instead
+   of half). Two different survivor stories would each need that many signatures. Honest phones sign only one,
+   so with fewer than a third of phones colluding, one of the stories must fail.
+
+A phone built with the authority key **never accepts a downgrade**: it won't join an unsigned round and never
+sends a plain update, whatever the server says.
+
+**Enrolment authority** (`src/enrolment.ts`). This is a separate service with its own key and database, and the
+separation is the point. If the aggregation server could issue certificates, it could invent participants and
+the signatures would prove nothing. Each service refuses to start with the other's configuration. In this
+prototype, one-time codes stand in for a university SSO login:
+
+```bash
+npm run authority:keygen -- ./authority/authority.key   # prints the public key
+```
+
+```bash
+ENROL_DB_PATH=./data/enrolment.db npm run enrol:codes -- 30   # one code per consenting student
+```
+
+```bash
+AUTHORITY_SECRET_KEY=$(cat ./authority/authority.key) npm run enrol   # POST /v1/enrol {code, devicePk} → {cert}
+```
+
+Codes are about 59 bits, stored only as hashes, usable once, and rate-limited (10 attempts a minute per
+address). The authority stores **which codes were used, not which device key it certified**. Certificates last
+`CERT_VALID_DAYS` (default 120, about a term).
+
+Measured (core tests, `test/signed.test.ts`, and a browser run):
+
+| Check | Result |
+|---|---|
+| Key-substitution attack | succeeds without signing; signed phones refuse the roster |
+| Two-stories attack with 2 of 9 phones colluding | succeeds without signing; signed phones refuse to unmask |
+| Uncertified device, certificate from another authority, advert replayed from another round, same device twice | refused by phones; turned away by the server at join time |
+| A phone signs two different survivor lists | refused |
+| 12 enrolled phones, one dropping out mid-round | exact sum of the 11 survivors |
+| Phone built for signed rounds, server running unsigned rounds | phone waits and sends nothing |
+| Real web app: enrol with a code (a wrong code is refused), then one of 10 phones in a signed round | all five phases complete; candidate built from all 10 |
+
+**What signing costs, and what it still trusts:**
+- **The enrolment authority must stay separate.** If it colludes with the aggregation server, or is breached,
+  it can mint fake phones and the protection is gone. Run it on different infrastructure under different
+  administrators, for example inside the university's identity team rather than the analytics team.
+- **More than two-thirds of phones must finish a round** (versus half), so rounds tolerate fewer dropouts, and
+  the guarantee assumes fewer than a third of the enrolled phones in a round collude with the server.
+- **Participation becomes linkable.** The server sees each phone's device key in every round it joins. It
+  deletes them when the round ends, but a malicious server could keep them and learn "the same (pseudonymous)
+  phone took part in rounds 3, 7 and 9". It still learns nothing about the phone's updates. The authority could
+  map device keys to students only if it were changed to log them. Anonymous credentials (for example blind
+  signatures, one token per round) would remove this linkability and are the natural next step.
+- **Poisoning is unchanged.** Signing makes phones accountable for *joining*, not for what they put inside their
+  masked update, so the trade-off above still applies. It does help indirectly: one enrolment code means one
+  phone per round, so an attacker can no longer flood a round.
+- On web, the signing key is kept in memory only, so a page reload means enrolling again (with a new code).
 
 ## Privacy and security design
 
