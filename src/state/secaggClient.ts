@@ -17,7 +17,8 @@ import { bytesToHex, hexToBytes, open, seal } from '../core/secagg/crypto';
 import { signingKeyPair, verifyCertificate, type DeviceCertificate, type DeviceIdentity } from '../core/secagg/identity';
 import type { CredentialWallet, Http, Session } from '../core/secagg/session';
 import { daysCovered, emptyWallet, needsRefill, prune, refill, take, type Wallet } from '../core/secagg/wallet';
-import { AUTHORITY_PK, ENROL_ENDPOINT, INGEST_KEY, TRIGGER_ENDPOINT } from './upload';
+import { serverRequest } from './serverHttp';
+import { AUTHORITY_PK, ENROL_ENDPOINT, INGEST_KEY } from './upload';
 
 const KEY_NAME = 'dequad.secagg.key';
 const WALLET_KEY_NAME = 'dequad.wallet.key';
@@ -71,27 +72,8 @@ export async function clearSecAgg(): Promise<void> {
   if (Platform.OS !== 'web') await SecureStore.deleteItemAsync(KEY_NAME).catch(() => {});
 }
 
-async function request(method: 'GET' | 'POST', path: string, body?: unknown, token?: string) {
-  try {
-    const res = await fetch(`${TRIGGER_ENDPOINT}${path}`, {
-      method,
-      cache: 'no-store',
-      headers: {
-        authorization: `Bearer ${INGEST_KEY}`,
-        'content-type': 'application/json',
-        ...(token ? { 'x-round-token': token } : {}),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    let parsed: unknown = null;
-    try {
-      parsed = await res.json();
-    } catch {}
-    return { status: res.status, body: parsed };
-  } catch {
-    return null;
-  }
-}
+const request = (method: 'GET' | 'POST', path: string, body?: unknown, token?: string) =>
+  serverRequest(method, path, { authorization: `Bearer ${INGEST_KEY}`, ...(token ? { 'x-round-token': token } : {}) }, body);
 
 export const http: Http = {
   get: (path, token) => request('GET', path, undefined, token),

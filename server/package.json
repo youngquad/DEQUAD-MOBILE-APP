@@ -11,7 +11,9 @@
     "seed:demo": "tsx scripts/seed-demo.ts",
     "enrol": "tsx src/enrolment-main.ts",
     "authority:keygen": "tsx scripts/authority-keygen.ts",
-    "enrol:codes": "tsx scripts/enrol-codes.ts"
+    "enrol:codes": "tsx scripts/enrol-codes.ts",
+    "relay": "tsx src/relay-main.ts",
+    "ohttp:keygen": "tsx scripts/ohttp-keygen.ts"
   },
   "engines": {
     "node": ">=22.13"
@@ -25,6 +27,9 @@
     "tsx": "^4.23.15"
   },
   "devDependencies": {
+    "@hpke/chacha20poly1305": "^1.8.1",
+    "@hpke/core": "^1.10.1",
+    "@hpke/ohttp": "^0.2.0",
     "@types/node": "^26.6.11",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

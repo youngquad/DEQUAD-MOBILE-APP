@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Alert, StyleSheet, Text, TextInput } from 'react-native';
 import type { Consent } from '../../core/engine';
 import { useStore } from '../../state/store';
+import { OHTTP_RELAY } from '../../state/serverHttp';
 import { AUTHORITY_PK, TRIGGER_ENDPOINT } from '../../state/upload';
 import { Body, Button, Card, colors, H2, Screen, Subtitle, Title, ToggleRow } from '../../ui/components';
 
@@ -57,7 +58,11 @@ export default function Privacy() {
         <Body muted>
           This is the complete content of everything queued to leave your phone.{' '}
           {TRIGGER_ENDPOINT
-            ? 'Items are sent automatically while the matching sharing option is on.'
+            ? `Items are sent automatically while the matching sharing option is on.${
+                OHTTP_RELAY
+                  ? ' Everything goes through an independent relay, encrypted so the relay can’t read it, and the university’s server never sees your phone’s network address.'
+                  : ''
+              }`
             : 'No university server is configured in this build, so nothing is sent.'}{' '}
           Values in these summaries are deliberately
           randomised, so they may not match what you see in the app. That’s what protects you.

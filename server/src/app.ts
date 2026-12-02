@@ -15,6 +15,7 @@ import { mountFederated } from './federatedRoutes';
 import type { ModelStore } from './modelStore';
 import { openSecAgg, type SecAggCoordinator } from './secagg';
 import { mountSecAgg } from './secaggRoutes';
+import { mountGateway } from './gateway';
 
 export const MAX_BATCH = 10;
 
@@ -73,10 +74,14 @@ export const socketAddress = (c: Context) =>
 
 export function createApp({ config, store, models, secagg: secaggIn, now = () => new Date(), clientKey }: AppDeps) {
   const secagg = secaggIn ?? openSecAgg(':memory:', { config, models, now });
-  const keyOf =
+  const outerKeyOf =
     clientKey ??
     ((c: Context) =>
       (config.trustProxy && c.req.header('x-forwarded-for')?.split(',')[0]?.trim()) || socketAddress(c));
+  // Requests that arrived through OHTTP carry no address: every one counts as a different client here,
+  // and the relay (which does see addresses) is responsible for per-client limits.
+  let ohttpSeq = 0;
+  const keyOf = (c: Context) => ((c.env as { ohttp?: boolean } | undefined)?.ohttp ? `ohttp:${++ohttpSeq}` : outerKeyOf(c));
   const app = new Hono();
   const allow = rateLimiter(config.rateLimitPerMinute);
   const allowUpdates = rateLimiter(config.rateLimitPerMinute);
@@ -190,6 +195,7 @@ export function createApp({ config, store, models, secagg: secaggIn, now = () =>
     },
   });
   mountDashboard(app);
+  if (config.ohttpKey) mountGateway(app, { key: config.ohttpKey, rateLimitPerMinute: config.ohttpRateLimitPerMinute, keyOf: outerKeyOf, now });
 
   app.notFound((c) => c.json({ error: 'not found' }, 404));
   app.onError((err, c) => {

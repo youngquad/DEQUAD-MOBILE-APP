@@ -7,12 +7,15 @@
  *   EXPO_PUBLIC_INGEST_KEY=...
  *   EXPO_PUBLIC_SECAGG_AUTHORITY_KEY=...   (optional: signed secure aggregation)
  *   EXPO_PUBLIC_ENROL_ENDPOINT=https://enrol.dequad.example.ac.uk
+ *   EXPO_PUBLIC_OHTTP_RELAY=https://relay.example.org      (optional: hide the phone's address; see serverHttp.ts)
+ *   EXPO_PUBLIC_OHTTP_KEYS=...                              (the gateway key config to pin)
  * The ingest key ships inside the app, so treat it as an anti-spam token, not
  * a secret. It can submit data and fetch the model; it can never read aggregates.
  */
 import { isValidModel, safeDpPolicy, type DpConfig } from '../core/federated';
 import type { RiskModel } from '../core/risk';
 import type { FederatedUpdate, NudgeTrigger } from '../core/types';
+import { serverRequest } from './serverHttp';
 import type { OutboxItem } from './store';
 
 export const TRIGGER_ENDPOINT = process.env.EXPO_PUBLIC_TRIGGER_ENDPOINT?.replace(/\/+$/, '') || null;
@@ -25,7 +28,7 @@ export const INGEST_KEY = process.env.EXPO_PUBLIC_INGEST_KEY ?? '';
 export const AUTHORITY_PK = process.env.EXPO_PUBLIC_SECAGG_AUTHORITY_KEY?.trim().toLowerCase() || null;
 export const ENROL_ENDPOINT = process.env.EXPO_PUBLIC_ENROL_ENDPOINT?.replace(/\/+$/, '') || null;
 
-const headers = { 'content-type': 'application/json', authorization: `Bearer ${INGEST_KEY}` };
+const headers = { authorization: `Bearer ${INGEST_KEY}` };
 
 export interface UploadResult {
   /** Outbox ids that can be removed: accepted, or permanently rejected. */
@@ -37,12 +40,7 @@ export interface UploadResult {
 }
 
 async function post(path: string, body: unknown): Promise<number | null> {
-  try {
-    const res = await fetch(`${TRIGGER_ENDPOINT}${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
-    return res.status;
-  } catch {
-    return null;
-  }
+  return (await serverRequest('POST', path, headers, body))?.status ?? null;
 }
 
 export async function uploadTriggers(items: OutboxItem[]): Promise<UploadResult> {
@@ -72,9 +70,9 @@ export type Aggregation = 'plain' | 'secure';
 export async function fetchModel(): Promise<{ model: RiskModel; dp: DpConfig; aggregation: Aggregation } | null> {
   if (!TRIGGER_ENDPOINT) return null;
   try {
-    const res = await fetch(`${TRIGGER_ENDPOINT}/v1/model`, { headers, cache: 'no-store' });
-    if (!res.ok) return null;
-    const body = (await res.json()) as { version?: unknown; weights?: unknown; dp?: unknown; aggregation?: unknown };
+    const res = await serverRequest('GET', '/v1/model', headers);
+    if (!res || res.status !== 200 || !res.body) return null;
+    const body = res.body as { version?: unknown; weights?: unknown; dp?: unknown; aggregation?: unknown };
     const model = { version: body.version, weights: body.weights };
     if (!isValidModel(model)) return null;
     return { model, dp: safeDpPolicy(body.dp), aggregation: body.aggregation === 'secure' ? 'secure' : 'plain' };

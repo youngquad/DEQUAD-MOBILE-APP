@@ -50,6 +50,14 @@ export interface Config {
    * every phone needs a device certificate, and phones verify each other rather than trusting this server.
    */
   secaggAuthorityKey: string | null;
+  /**
+   * Oblivious HTTP gateway key (X25519 secret, hex) and its key ID. When set, the server also accepts requests
+   * encapsulated by phones and forwarded by a separately run relay (POST /ohttp), so it never learns phones'
+   * network addresses. Null = no gateway.
+   */
+  ohttpKey: { keyId: number; secretKey: string } | null;
+  /** Per-source budget for POST /ohttp. All phones arrive from the relay's few addresses, so it must be large. */
+  ohttpRateLimitPerMinute: number;
 }
 
 const list = (v: string | undefined) =>
@@ -83,6 +91,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const secaggAuthorityKey = env.SECAGG_AUTHORITY_KEY?.trim().toLowerCase() || null;
   if (secaggAuthorityKey && !/^[0-9a-f]{64}$/.test(secaggAuthorityKey))
     throw new Error('SECAGG_AUTHORITY_KEY must be a 32-byte hex Ed25519 public key.');
+  const ohttpSecret = env.OHTTP_KEY?.trim().toLowerCase() || null;
+  if (ohttpSecret && !/^[0-9a-f]{64}$/.test(ohttpSecret)) throw new Error('OHTTP_KEY must be a 32-byte hex X25519 secret key.');
+  const ohttpKeyId = Number(env.OHTTP_KEY_ID ?? 1);
+  if (!Number.isInteger(ohttpKeyId) || ohttpKeyId < 0 || ohttpKeyId > 255) throw new Error('OHTTP_KEY_ID must be 0–255.');
+  if (env.RELAY_GATEWAY_URL) throw new Error('RELAY_GATEWAY_URL belongs to the relay: run the OHTTP relay separately.');
   return {
     port: Number(env.PORT ?? 8787),
     dbPath: env.DB_PATH ?? './data/triggers.db',
@@ -107,5 +120,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     secaggMinClients,
     secaggPhaseSeconds: Number(env.SECAGG_PHASE_SECONDS ?? 300),
     secaggAuthorityKey,
+    ohttpKey: ohttpSecret ? { keyId: ohttpKeyId, secretKey: ohttpSecret } : null,
+    ohttpRateLimitPerMinute: Number(env.OHTTP_RATE_LIMIT_PER_MINUTE ?? 20_000),
   };
 }

@@ -35,9 +35,12 @@ EXPO_PUBLIC_TRIGGER_ENDPOINT=https://triggers.example.ac.uk EXPO_PUBLIC_INGEST_K
 | `GET /v1/model` | ingest, staff or admin key | Active model `{version, weights, dp, aggregation}` for apps to download. `aggregation` is `plain` or `secure`. |
 | `POST /v1/model-updates` | ingest key | Plain mode only (`410` in secure mode). Body `{ "updates": [FederatedUpdate, …] }`, 1–5 items. `202`, or `409 {activeVersion}` if computed against an old model. |
 | `GET /v1/secagg/round` | ingest key | Secure mode: the round to join, `{round: {id, phase, modelVersion, dim, secondsLeft}}` or `{round: null}`. |
-| `POST /v1/secagg/rounds/:id/advertise` · `GET …/roster` · `POST …/shares` · `GET …/inbox` · `POST …/masked` · `GET …/survivors` · `POST …/unmask` | ingest key + `x-round-token` | The phases of a secure aggregation round (see below). `425` means "not yet, poll again"; `410` means the round has moved on without you. In signed rounds, `advertise` also needs `{cert, sig}`. |
+| `POST /v1/secagg/rounds/:id/advertise` · `GET …/roster` · `POST …/shares` · `GET …/inbox` · `POST …/masked` · `GET …/survivors` · `POST …/unmask` | ingest key + `x-round-token` | The phases of a secure aggregation round (see below). `425` means "not yet, poll again"; `410` means the round has moved on without you. In signed rounds, `advertise` also needs `{token, epochKey, sig}` (an anonymous credential). |
 | `POST /v1/secagg/rounds/:id/consistency` · `GET …/consistency` | ingest key + `x-round-token` | Signed rounds only: submit your signature on the survivor list; fetch everyone's signatures before unmasking. |
 | `POST /v1/enrol` (enrolment authority, separate service) | one-time code | `{code, devicePk}` → `201 {cert}`; `403` if the code is unknown or used. `GET /v1/authority` returns the public key. |
+| `POST /v1/tokens` (enrolment authority) | device certificate + signature | Blind-signs anonymous round credentials, at most one per device per (day, slot). |
+| `POST /ohttp` · `GET /ohttp-keys` | none (the encapsulated request carries its own auth) | Oblivious HTTP gateway, when `OHTTP_KEY` is set. Only reached through the relay. |
+| `POST /ohttp` · `GET /ohttp-keys` (relay, separate service) | none | Forwards encrypted requests to the gateway; serves one cached copy of its key config. |
 | `GET /v1/model/status` | staff or admin key | Active model, candidate, updates waiting, version history, privacy settings, and secure-round progress (counts only). |
 | `POST /v1/model/candidates/:v/promote` · `/reject` | admin key | Release or reject the candidate. |
 | `GET /healthz` | none | Liveness check. |
@@ -306,8 +309,8 @@ Measured (core tests, `test/signed.test.ts`, and a browser run):
   the guarantee assumes fewer than a third of the enrolled phones in a round collude with the server.
 - **Unlinkability has limits.** Credentials stop the aggregation server linking rounds by what phones *send*,
   and the authority never learns which rounds a phone joined. They don't hide the network: a server that logs
-  IP addresses, or timing, could still link rounds. For that, put rounds behind a relay such as Oblivious HTTP
-  (OHTTP) run by a third party. Also:
+  IP addresses, or timing, could still link rounds. The OHTTP relay (next section) closes the address part.
+  Also:
   - *Authority and server colluding.* Blinding means even together they can't match a credential to the
     request it came from. But the authority could hand one student a slot key nobody else has (key tagging).
     Phones only take part with others who hold the same published key, so the server would then have to fill
@@ -322,6 +325,78 @@ Measured (core tests, `test/signed.test.ts`, and a browser run):
   update can't be traced or banned either.
 - On web, the signing key and wallet are kept in memory only, so a page reload means enrolling again (with a
   new code).
+
+## Network-level unlinkability (Oblivious HTTP)
+
+Anonymous credentials stop the server linking a phone's rounds by *content*. A phone's network address would
+still link them. With Oblivious HTTP ([RFC 9458](https://www.rfc-editor.org/rfc/rfc9458)), every request the app
+makes to this server (triggers, model download, every secure-aggregation message) is:
+
+1. encoded as a Binary HTTP message (RFC 9292) and padded with zeros to a coarse size (1 KiB, then powers of two);
+2. encrypted with HPKE (RFC 9180: X25519, HKDF-SHA256, ChaCha20-Poly1305 or AES-128-GCM) to this server's gateway
+   key;
+3. sent to a **relay** run by someone else, which forwards it to the gateway (`POST /ohttp`) and sends back the
+   encrypted reply.
+
+The relay sees the phone's address but only ciphertext. The gateway sees the request but only the relay's address.
+Unless the two operators collude, nobody can tie a request to an address, or tell that two requests came from the
+same address.
+
+```bash
+npm run ohttp:keygen -- ./secrets/ohttp.key        # prints the key config to pin in the app
+```
+
+```bash
+OHTTP_KEY=$(cat ./secrets/ohttp.key) npm start     # gateway: POST /ohttp, GET /ohttp-keys
+```
+
+```bash
+RELAY_GATEWAY_URL=https://dequad.example.ac.uk/ohttp npm run relay   # on the relay operator's infrastructure
+```
+
+Build the app with `EXPO_PUBLIC_OHTTP_RELAY=https://relay.example.org` and `EXPO_PUBLIC_OHTTP_KEYS=<key config>`.
+
+Design choices:
+- **No downgrade.** An app built with a relay never contacts the server directly. If the relay is down,
+  requests fail and are retried later.
+- **Pinned key.** A gateway that gave each phone its own key could tell phones apart by key. The app pins the
+  key config at build time. Without a pinned key, it fetches the config from the relay, which caches one copy and
+  serves it to everyone. If the gateway rotates its key, it answers with the standard "key unknown" problem and an
+  unpinned app refetches once.
+- **The gateway is not an open proxy.** It runs decrypted requests against this server's own `/v1/` API only, and
+  passes on only `authorization`, `content-type`, `accept` and `x-round-token`, so a request can't smuggle in an
+  `X-Forwarded-For`.
+- **Abuse limits move to the relay.** The relay rate-limits per client address (in memory, salted hashes, no
+  logs). The gateway can't, so each request that comes through OHTTP is rate-limited on its own, plus a large
+  per-address budget on `POST /ohttp` itself. Secure-aggregation messages are still limited per round token.
+- **The relay forwards only the media type.** No cookies, user agent or forwarding headers reach the gateway.
+  It passes back only encrypted replies and the gateway's key-problem reports.
+- **Separation is enforced at start-up.** The relay refuses to start with the server's or the authority's
+  settings, and vice versa.
+
+Measured (`test/ohttp.test.ts`):
+
+| Check | Result |
+|---|---|
+| Our client with an independent implementation's gateway (`@hpke/ohttp`), AES-128-GCM and ChaCha20-Poly1305 | works both ways; the gateway sees exactly the request sent |
+| That implementation's client through our relay and gateway, both ciphers | works |
+| 10 phones run a whole secure round through the relay | completes; the relay saw no ingest key, path, key or round ID, only the `content-type` header, and at most 3 distinct request sizes |
+| Gateway rotated its key | the phone refetches the config through the relay and retries once |
+| Encapsulated request for the dashboard or `/ohttp-keys`, or with a spoofed `X-Forwarded-For` | refused (403), or the header is dropped |
+| Gateway unreachable | the relay keeps serving its cached key config, and answers 502 to requests |
+
+What it doesn't do:
+- **Timing.** The relay forwards each request at once, so a party watching both sides of the relay could match
+  requests by time. A relay that batches or delays requests, and phones that send at random times, would help.
+  Secure-aggregation rounds already make phones act at roughly the same moments.
+- **Collusion.** If the relay operator and the university share logs, addresses can be linked to requests again.
+  The relay is only worth running if someone independent runs it: for example a students' union, or a commercial
+  OHTTP relay service.
+- **The enrolment authority still sees addresses.** It knows who you are anyway (that's its job). Credentials are
+  blind, so its address logs can't be matched to rounds.
+- **Within one round, requests are linkable** by the round token. They have to be: the server needs to know which
+  messages belong to which participant.
+- **Cost.** Padding and encryption add about 1 KiB per small request, and one X25519 operation per request.
 
 ## Privacy and security design
 
