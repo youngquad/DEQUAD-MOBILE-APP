@@ -2,6 +2,7 @@ import React from 'react';
 import { Alert, Text } from 'react-native';
 import type { Consent } from '../../core/engine';
 import { useStore } from '../../state/store';
+import { TRIGGER_ENDPOINT } from '../../state/upload';
 import { Body, Button, Card, colors, H2, Screen, Subtitle, Title, ToggleRow } from '../../ui/components';
 
 export default function Privacy() {
@@ -43,9 +44,12 @@ export default function Privacy() {
       <Card>
         <H2>Waiting to send ({state.outbox.length})</H2>
         <Body muted>
-          This is the complete content of everything queued to leave your phone. No university endpoint is configured
-          in this build, so nothing is actually sent. Values in these summaries are deliberately randomised, so they may
-          not match what you see in the app. That’s what protects you.
+          This is the complete content of everything queued to leave your phone.{' '}
+          {TRIGGER_ENDPOINT
+            ? 'Weekly summaries are sent automatically while sharing is on.'
+            : 'No university server is configured in this build, so nothing is sent.'}{' '}
+          Model updates stay here until the shared-model service exists. Values in these summaries are deliberately
+          randomised, so they may not match what you see in the app. That’s what protects you.
         </Body>
         {state.outbox.length === 0 ? (
           <Body muted>Nothing queued.</Body>

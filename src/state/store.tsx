@@ -15,6 +15,7 @@ import { mulberry32 } from '../core/privacy';
 import { DEFAULT_MODEL, type RiskModel } from '../core/risk';
 import { simulateStudent } from '../core/simulate';
 import { addDays } from '../core/time';
+import { uploadTriggers } from './upload';
 import {
   EMPTY_PERSONA,
   type FederatedUpdate,
@@ -82,6 +83,7 @@ type Action =
   | { type: 'reportOutcome'; helped: boolean }
   | { type: 'queue'; items: OutboxItem[]; week: string }
   | { type: 'clearOutbox' }
+  | { type: 'removeFromOutbox'; ids: string[] }
   | { type: 'wipe' };
 
 function reducer(s: AppState, a: Action): AppState {
@@ -129,8 +131,15 @@ function reducer(s: AppState, a: Action): AppState {
         bandit: recordOutcome(s.bandit, s.pending.context, s.pending.intervention, a.helped),
         pending: null,
       };
-    case 'queue':
-      return { ...s, outbox: [...s.outbox, ...a.items], lastAssessedWeek: a.week };
+    case 'queue': {
+      // There is no federated-learning server yet, so keep only the newest few model updates.
+      const outbox = [...s.outbox, ...a.items];
+      const fl = outbox.filter((o) => o.kind === 'federated_update');
+      const dropFl = new Set(fl.slice(0, Math.max(0, fl.length - 4)).map((o) => o.id));
+      return { ...s, outbox: outbox.filter((o) => !dropFl.has(o.id)), lastAssessedWeek: a.week };
+    }
+    case 'removeFromOutbox':
+      return { ...s, outbox: s.outbox.filter((o) => !a.ids.includes(o.id)) };
     case 'clearOutbox':
       return { ...s, outbox: [] };
     case 'wipe':
@@ -218,6 +227,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       });
     }
   }, [assessment, state]);
+
+  // Upload consented triggers whenever some are queued. Retries after 5 minutes if offline or rate-limited.
+  const uploading = useRef(false);
+  const [retryTick, setRetryTick] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    if (!state.hydrated || !state.consent.shareTriggers || uploading.current) return;
+    if (!state.outbox.some((o) => o.kind === 'trigger')) return;
+    uploading.current = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    uploadTriggers(state.outbox).then(({ done, retryLater }) => {
+      uploading.current = false;
+      if (done.length) dispatch({ type: 'removeFromOutbox', ids: done });
+      if (retryLater) timer = setTimeout(setRetryTick, 5 * 60_000);
+    });
+    return () => clearTimeout(timer);
+  }, [state.hydrated, state.consent.shareTriggers, state.outbox, retryTick]);
 
   const log = useCallback((event: SignalEvent) => dispatch({ type: 'log', event }), []);
 

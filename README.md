@@ -35,7 +35,8 @@ on the **My patterns** tab.
 
 Only the two types `NudgeTrigger` and `FederatedUpdate` in `src/core/types.ts`. Neither has a student ID, module
 codes, timestamps finer than an ISO week, or raw activity values. The **Privacy** tab shows the exact JSON queued
-to send. No server endpoint is configured in this build, so **nothing is actually transmitted yet**.
+to send. Triggers go to the [trigger server](server/README.md) when `EXPO_PUBLIC_TRIGGER_ENDPOINT` and
+`EXPO_PUBLIC_INGEST_KEY` are set at build time. Without them, nothing leaves the phone.
 
 ## Feasibility simulation results (synthetic data)
 
@@ -61,8 +62,8 @@ disengage mid-term. The run compares fixed cohort-wide thresholds (a "legacy das
 
 ## Not built yet (prototype limits)
 
-- No backend: trigger and update upload, the FedAvg server and the audit dashboard exist only as reference
-  functions in `src/core`.
+- The trigger server (`server/`) is built. The federated-learning aggregation server and the audit dashboard
+  exist only as reference functions in `src/core`. Model updates stay queued on the device.
 - No VLE/LMS integration: signals are self-logged or demo data. A real deployment would read them on-device via
   LTI/xAPI with consent.
 - No authentication, encrypted local storage (consider `expo-secure-store` / SQLCipher), notifications, or
@@ -80,5 +81,6 @@ src/
     __tests__/         Unit tests + feasibility simulation
   state/store.tsx      On-device state (AsyncStorage), weekly assessment, outbox
   ui/                  Components and student-facing copy
+server/                Trigger ingestion and cohort-aggregate API (Hono + SQLite), see server/README.md
 docs/                  Innovate UK proposal draft
 ```

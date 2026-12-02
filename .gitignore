@@ -39,3 +39,9 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Trigger server data
+server/data/
+*.db
+*.db-wal
+*.db-shm
