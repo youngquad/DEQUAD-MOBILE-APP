@@ -1,0 +1,84 @@
+# DEQUAD – privacy-first student success companion
+
+A working prototype of the mobile app described in [`docs/innovate-uk-proposal-draft.md`](docs/innovate-uk-proposal-draft.md).
+Expo / React Native (SDK 58), TypeScript, Expo Router.
+
+All behavioural analysis runs **on the student's phone**. The university only ever receives
+randomised, anonymous weekly summaries, and only with the student's consent.
+
+## Run it
+
+```bash
+npm install
+npx expo start          # then press i (iOS simulator), a (Android) or scan the QR code with Expo Go
+npm test                # engine unit tests + feasibility simulation
+npm run simulate        # prints the fairness comparison table
+npm run typecheck
+```
+
+New users see onboarding and consent first. On the **Today** tab, tap **Load demo data** to fill the app with
+ten weeks of a student whose routine starts to drift.
+
+## How the four differentiators map to code
+
+| Proposal differentiator | Where | What it does |
+|---|---|---|
+| **Privacy-preserving edge AI** | `src/core/privacy.ts`, `src/core/federated.ts` | Weekly triggers go through k-ary randomised response (local differential privacy, ε split across fields). Null fields are randomised too, so "nothing to report" can't be told apart from a real report. The model learns through DP-FedAvg-style updates: clipped and Gaussian-noised gradients. Example counts are bucketed, and the server skips rounds with fewer than 20 clients. The secure RNG comes from `expo-crypto`. |
+| **Micro-behavioural signals** | `src/core/features.ts`, `src/core/drift.ts` | Submission-timing lead, peer-collaboration volume, help-seeking fragmentation (distinct services), self-reported mood, and study time. Each is scored as *adverse drift from the student's own baseline* (EWMA with a variance correction), not against cohort norms. |
+| **Closed-loop Next Best Action** | `src/core/bandit.ts` | A contextual Thompson-sampling bandit over five supportive interventions, learning from "did it help?" feedback. Safety gates: tutor contact needs both consent and an elevated band, and every intervention has a cool-down. |
+| **Bias auditing** | `src/core/fairness.ts`, `src/core/__tests__/simulation.test.ts` | Per-group FPR/TPR parity, with ratio thresholds *and* a two-proportion significance test. Small groups are suppressed. Declared personas widen what counts as "normal" (`personaTolerance`). |
+
+The risk model (`src/core/risk.ts`) is a small logistic regression, so every flag can be explained to the student
+on the **My patterns** tab.
+
+### What leaves the device
+
+Only the two types `NudgeTrigger` and `FederatedUpdate` in `src/core/types.ts`. Neither has a student ID, module
+codes, timestamps finer than an ISO week, or raw activity values. The **Privacy** tab shows the exact JSON queued
+to send. No server endpoint is configured in this build, so **nothing is actually transmitted yet**.
+
+## Feasibility simulation results (synthetic data)
+
+`npm run simulate`: 2,000 synthetic students. Personas have legitimately different routines, and about 20%
+disengage mid-term. The run compares fixed cohort-wide thresholds (a "legacy dashboard") with this engine:
+
+| | Legacy thresholds | This engine |
+|---|---|---|
+| Overall false-positive rate | ~23% | ~4% |
+| Worst group FPR (part-time/carers) | ~70% | ~6% |
+| Worst group FPR ÷ cohort FPR | 2–3× | ~1.2–1.9× |
+| At-risk students caught | 100% | 100% |
+
+**Read these honestly:**
+- This is **synthetic data from our own generator**. It shows the method works as designed, not that it will
+  perform this way on real students. Real data from a partner trial is required.
+- The simulated disengagement is fairly abrupt, so both approaches catch everyone. The engine does **not** yet
+  flag earlier than the legacy rule in this simulation (both take about 0.8 weeks from onset). Showing earlier
+  detection needs subtler, more realistic drift patterns.
+- **Known open issue:** a small residual over-flagging of part-time/carer and commuter students remains, and on
+  some random seeds the audit reports it as significant. The test suite records this rather than hiding it. Closing
+  this gap is the funded R&D in WP4 (for example, per-persona threshold calibration driven by the audit).
+
+## Not built yet (prototype limits)
+
+- No backend: trigger and update upload, the FedAvg server and the audit dashboard exist only as reference
+  functions in `src/core`.
+- No VLE/LMS integration: signals are self-logged or demo data. A real deployment would read them on-device via
+  LTI/xAPI with consent.
+- No authentication, encrypted local storage (consider `expo-secure-store` / SQLCipher), notifications, or
+  accessibility audit.
+- On web, `Alert` dialogs (for example "When was it due?" and the delete confirmation) don't appear. These are
+  native-first flows.
+- The model weights and population priors are hand-set placeholders until trained on trial data.
+
+## Project layout
+
+```
+src/
+  app/                 Expo Router screens (onboarding, tabs: Today, My patterns, Support, Privacy)
+  core/                Pure TypeScript engine – no React, fully unit-tested
+    __tests__/         Unit tests + feasibility simulation
+  state/store.tsx      On-device state (AsyncStorage), weekly assessment, outbox
+  ui/                  Components and student-facing copy
+docs/                  Innovate UK proposal draft
+```
