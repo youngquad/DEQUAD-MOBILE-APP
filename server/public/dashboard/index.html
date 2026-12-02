@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en-GB">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>DEQUAD – Student support dashboard</title>
+    <link rel="stylesheet" href="/dashboard/styles.css" />
+    <script type="module" src="/dashboard/app.js"></script>
+  </head>
+  <body>
+    <div class="viz-root">
+      <header class="topbar">
+        <div>
+          <h1>Student support dashboard</h1>
+          <p class="sub">Cohort-level estimates from anonymous, randomised weekly reports</p>
+        </div>
+        <button id="signout" class="ghost" hidden>Sign out</button>
+      </header>
+
+      <!-- Sign-in -->
+      <section id="signin" class="card narrow" hidden>
+        <h2>Sign in</h2>
+        <p class="muted">Enter your staff access key. It is kept only in this browser tab and cleared when you close it.</p>
+        <form id="signin-form" novalidate>
+          <label for="key">Staff access key</label>
+          <input id="key" name="key" type="password" autocomplete="off" required />
+          <p id="signin-error" class="error" role="alert"></p>
+          <button type="submit">Sign in</button>
+        </form>
+      </section>
+
+      <!-- Dashboard -->
+      <main id="dash" hidden>
+        <div class="filters" role="group" aria-label="Filters">
+          <label>Cohort <select id="cohort"></select></label>
+          <label
+            >Period
+            <select id="range">
+              <option value="8">Last 8 weeks</option>
+              <option value="12" selected>Last 12 weeks</option>
+              <option value="26">Last 26 weeks</option>
+            </select>
+          </label>
+          <label
+            >Estimate
+            <select id="window">
+              <option value="4" selected>4-week rolling (recommended)</option>
+              <option value="1">Single week (noisier)</option>
+            </select>
+          </label>
+        </div>
+
+        <aside class="notice">
+          <strong>These are estimates, not lists of students.</strong> Each student’s phone randomises its report before
+          sending, so no single report can be trusted and no student can be identified. Use these figures to plan
+          cohort-wide support, such as deadline clinics, peer-mentoring drives or wellbeing drop-ins. Weeks with fewer
+          than <span id="min-reports">50</span> reports are not shown.
+        </aside>
+
+        <p id="empty" class="card muted" hidden></p>
+
+        <section class="tiles" id="tiles" aria-live="polite"></section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Students showing signs of difficulty</h2>
+              <p class="muted">Estimated share of the cohort, with 95% confidence range (shaded). Click a week to see its breakdown.</p>
+            </div>
+            <button class="ghost" data-toggle="trend">Show table</button>
+          </div>
+          <div class="legend" id="trend-legend"></div>
+          <div class="chart" id="trend-chart"></div>
+          <div class="table-wrap" id="trend-table" hidden></div>
+        </section>
+
+        <div class="grid2">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>What’s changing</h2>
+                <p class="muted" id="factor-sub">Main area of change reported in the selected week.</p>
+              </div>
+              <button class="ghost" data-toggle="factor">Show table</button>
+            </div>
+            <div class="chart" id="factor-chart"></div>
+            <div class="table-wrap" id="factor-table" hidden></div>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Suggestions offered</h2>
+                <p class="muted" id="intervention-sub">What students’ apps suggested in the selected week.</p>
+              </div>
+              <button class="ghost" data-toggle="intervention">Show table</button>
+            </div>
+            <div class="chart" id="intervention-chart"></div>
+            <div class="table-wrap" id="intervention-table" hidden></div>
+          </section>
+        </div>
+
+        <section class="card muted small">
+          <h2>Reading the breakdowns</h2>
+          <p>
+            Students with nothing to report still send a randomised answer, so every category gets some background
+            share. The dashed line marks an even split. Categories well above it show where the cohort is
+            concentrated. Compare categories and weeks with each other, not with zero.
+          </p>
+        </section>
+      </main>
+
+      <div id="tooltip" class="tooltip" role="status" hidden></div>
+    </div>
+  </body>
+</html>

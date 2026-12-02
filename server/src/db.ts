@@ -13,6 +13,8 @@ export interface TriggerStore {
   insertMany(triggers: NudgeTrigger[]): void;
   forCohortWeek(cohort: string, isoWeek: string): NudgeTrigger[];
   weeksForCohort(cohort: string, limit: number): string[];
+  /** Cohorts with at least `min` reports in some single week. */
+  publishableCohorts(min: number): string[];
   close(): void;
 }
 
@@ -45,7 +47,16 @@ export function openStore(path: string): TriggerStore {
     `SELECT DISTINCT iso_week FROM triggers WHERE cohort_bucket = ? ORDER BY iso_week DESC LIMIT ?`,
   );
 
+  const publishable = db.prepare(
+    `SELECT DISTINCT cohort_bucket FROM (
+       SELECT cohort_bucket, iso_week, COUNT(*) AS n FROM triggers GROUP BY cohort_bucket, iso_week
+     ) WHERE n >= ? ORDER BY cohort_bucket`,
+  );
+
   return {
+    publishableCohorts(min) {
+      return (publishable.all(min) as { cohort_bucket: string }[]).map((r) => r.cohort_bucket);
+    },
     insertMany(triggers) {
       db.exec('BEGIN');
       try {

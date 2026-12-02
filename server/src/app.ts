@@ -10,8 +10,26 @@ import { summarise } from './aggregate';
 import type { Config } from './config';
 import type { TriggerStore } from './db';
 import { validateTrigger } from './validate';
+import { mountDashboard } from './dashboard';
 
 export const MAX_BATCH = 10;
+
+/** Monday (UTC) of an ISO week label like "2026-W48". */
+export function isoWeekMonday(label: string): Date {
+  const [y, w] = label.split('-W').map(Number);
+  const jan4 = new Date(Date.UTC(y, 0, 4));
+  const monday1 = addDays(jan4, -((jan4.getUTCDay() + 6) % 7));
+  return addDays(monday1, (w - 1) * 7);
+}
+
+/** The week itself and the (n−1) weeks before it. */
+export function windowWeeks(label: string, n: number): string[] {
+  const monday = isoWeekMonday(label);
+  return Array.from({ length: n }, (_, k) => isoWeek(addDays(monday, -7 * k)));
+}
+
+/** ?window=1 (single week, default) or ?window=4 (rolling 4 weeks pooled). */
+const windowParam = (v: string | undefined) => (v === '4' ? 4 : 1);
 
 export interface AppDeps {
   config: Config;
@@ -97,11 +115,19 @@ export function createApp({ config, store, now = () => new Date(), clientKey }: 
   // ---- Aggregates (support teams) ------------------------------------------
   const staff = bearerAuth({ token: config.staffKeys });
 
+  // Only cohorts that have ever met the reporting threshold are listed, so the
+  // list itself can't reveal that a tiny cohort exists.
+  app.get('/v1/cohorts', staff, (c) =>
+    c.json({ cohorts: store.publishableCohorts(config.minReports), minReports: config.minReports }),
+  );
+
   app.get('/v1/cohorts/:cohort/weeks/:week/summary', staff, (c) => {
     const { cohort, week } = c.req.param();
     if (!/^\d{4}-W\d{2}$/.test(week)) return c.json({ error: 'invalid week' }, 400);
-    const summary = summarise(store.forCohortWeek(cohort, week), cohort, week, config.minReports);
-    return c.json(summary);
+    const win = windowParam(c.req.query('window'));
+    // Pooling weeks costs no extra privacy: each report was randomised once, on the device, when it was sent.
+    const pooled = windowWeeks(week, win).flatMap((w) => store.forCohortWeek(cohort, w));
+    return c.json({ ...summarise(pooled, cohort, week, config.minReports), windowWeeks: win });
   });
 
   app.get('/v1/cohorts/:cohort/trend', staff, (c) => {
@@ -110,10 +136,13 @@ export function createApp({ config, store, now = () => new Date(), clientKey }: 
     // Walk back from the last complete week so missing weeks show up as unpublished, not silently skipped.
     const end = now();
     const labels = Array.from({ length: weeks }, (_, i) => isoWeek(addDays(end, -7 * (weeks - i))));
+    const win = windowParam(c.req.query('window'));
     return c.json({
       cohortBucket: cohort,
+      windowWeeks: win,
       weeks: labels.map((w) => {
-        const s = summarise(store.forCohortWeek(cohort, w), cohort, w, config.minReports);
+        const pooled = windowWeeks(w, win).flatMap((x) => store.forCohortWeek(cohort, x));
+        const s = summarise(pooled, cohort, w, config.minReports);
         return s.published
           ? {
               isoWeek: w,
@@ -124,10 +153,12 @@ export function createApp({ config, store, now = () => new Date(), clientKey }: 
               emergingShare: s.riskBand.emerging.share,
               emergingCi95: s.riskBand.emerging.ci95,
             }
-          : { isoWeek: w, published: false };
+          : { isoWeek: w, published: false, reason: s.reason };
       }),
     });
   });
+
+  mountDashboard(app);
 
   app.notFound((c) => c.json({ error: 'not found' }, 404));
   app.onError((err, c) => {

@@ -30,7 +30,11 @@ EXPO_PUBLIC_TRIGGER_ENDPOINT=https://triggers.example.ac.uk EXPO_PUBLIC_INGEST_K
 | `POST /v1/triggers` | ingest key | Body `{ "triggers": [NudgeTrigger, …] }`, 1–10 items, ≤ 8 KB. All-or-nothing. Returns `202 {accepted}`. |
 | `GET /v1/cohorts/:cohort/weeks/:isoWeek/summary` | staff key | Debiased estimates, with 95% confidence intervals, of risk bands, main factors and chosen interventions. |
 | `GET /v1/cohorts/:cohort/trend?weeks=8` | staff key | Week-by-week estimated share of students in the "elevated" and "emerging" bands. Unpublished weeks are marked, not skipped. |
+| `GET /v1/cohorts` | staff key | Cohorts that have met the reporting threshold at least once (smaller ones aren't listed). |
 | `GET /healthz` | none | Liveness check. |
+| `GET /dashboard` | page is public, data needs a staff key | Staff dashboard (see below). |
+
+Add `?window=4` to the summary and trend endpoints to pool the 4 weeks up to and including the given week.
 
 Example summary (abridged):
 
@@ -40,6 +44,39 @@ Example summary (abridged):
   "riskBand": { "elevated": { "estimate": 297.4, "share": 0.099, "ci95": [0.072, 0.126] }, "…": {} }
 }
 ```
+
+## Staff dashboard
+
+Open `http://localhost:8787/dashboard` and sign in with a staff key. The key is kept only in that browser tab's
+`sessionStorage`. The dashboard has:
+
+- **Summary tiles:** estimated share of the cohort "harder than usual" and with "some changes", each with a 95%
+  range. A change is only called a change when it's bigger than the noise; otherwise it says "no clear change".
+- **Trend chart:** both measures over 8, 12 or 26 weeks, with shaded confidence bands. Weeks below the threshold
+  are shown as gaps. Hover for details, and click a week to see its breakdown.
+- **Breakdowns:** main area of change and suggestions offered, with confidence whiskers and an "even split"
+  reference line.
+- **Accessibility:** a table view for every chart, keyboard navigation, light and dark mode, and screen-reader
+  summaries.
+- **Estimate choice:** 4-week rolling (the default) or single week.
+
+**Why the default is 4-week rolling:** at ε = 3, split across three fields, a cohort of about 400 students gives
+a single-week 95% range of roughly ±11 percentage points. That's too noisy to act on. Pooling 4 weeks roughly
+halves the range and costs no extra privacy, because each report was randomised once, on the device. Small
+cohorts (under about 100) stay too noisy to be useful even when pooled. See the note on ε in "Known limitations".
+
+Demo data (synthetic, clearly labelled, refuses to write to a path without "demo", "test" or "tmp" in it):
+
+```bash
+DB_PATH=./data/demo.db npm run seed:demo
+```
+```bash
+INGEST_KEYS=dev-ingest STAFF_KEYS=dev-staff DB_PATH=./data/demo.db npm start
+```
+
+The dashboard is three static files in `public/dashboard/`, with no build step and no dependencies. It's served
+with a strict CSP: no inline script or style, same-origin requests only, no framing. All data is inserted as text,
+never as HTML.
 
 ## Privacy and security design
 
@@ -75,4 +112,10 @@ Example summary (abridged):
   report. Compare them across categories and weeks rather than reading them as absolute numbers.
 - There's no federated-learning aggregation endpoint yet. Model updates stay queued on the device, capped at
   the 4 newest.
-- No dashboard UI; the API returns JSON only.
+- **The privacy budget sets how useful the numbers are.** ε = 3 is split evenly across risk band, factor and
+  intervention, so the risk band, the field staff care about most, gets only ε = 1. Options are to give the risk
+  band a larger share (for example 2 / 0.5 / 0.5), drop the intervention field, or use a shuffler. This is a
+  privacy-versus-usefulness decision for the project's ethics and DPIA process, not a code default to change
+  quietly.
+- The dashboard has no per-user staff accounts or audit log yet; staff keys are shared secrets. Put it behind the
+  university's SSO before a trial.

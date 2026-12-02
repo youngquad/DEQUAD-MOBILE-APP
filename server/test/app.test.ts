@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createApp } from '../src/app';
+import { createApp, isoWeekMonday, windowWeeks } from '../src/app';
 import type { Config } from '../src/config';
 import { loadConfig } from '../src/config';
 import { openStore } from '../src/db';
@@ -183,5 +183,44 @@ describe('aggregates', () => {
     expect(t.weeks).toHaveLength(4);
     expect(t.weeks.at(-1)).toMatchObject({ isoWeek: LAST_WEEK, published: true });
     expect(t.weeks[0].published).toBe(false);
+  });
+});
+
+describe('rolling window', () => {
+  it('maps ISO week labels back to Mondays, across year ends', () => {
+    expect(isoWeekMonday('2026-W49').toISOString()).toBe('2026-11-30T00:00:00.000Z');
+    expect(isoWeekMonday('2026-W53').toISOString()).toBe('2026-12-28T00:00:00.000Z');
+    expect(windowWeeks('2027-W02', 4)).toEqual(['2027-W02', '2027-W01', '2026-W53', '2026-W52']);
+  });
+
+  it('pools four weeks: publishes when the pooled total meets the threshold', async () => {
+    const { app } = setup({ minReports: 20, maxWeekAge: 4 });
+    for (let k = 1; k <= 4; k++) {
+      await post(app, { triggers: Array(8).fill(trigger({ isoWeek: isoWeek(addDays(NOW, -7 * k)) })) });
+    }
+    const single = await (await get(app, `/v1/cohorts/FT-UG-Y1/weeks/${LAST_WEEK}/summary`)).json();
+    const pooled = await (await get(app, `/v1/cohorts/FT-UG-Y1/weeks/${LAST_WEEK}/summary?window=4`)).json();
+    expect(single.published).toBe(false);
+    expect(pooled).toMatchObject({ published: true, reports: 32, windowWeeks: 4 });
+  });
+
+  it('lists only cohorts that have met the threshold', async () => {
+    const { app } = setup({ minReports: 5 });
+    await post(app, { triggers: Array(6).fill(trigger()) });
+    await post(app, { triggers: Array(2).fill(trigger({ cohortBucket: 'TINY' })) });
+    const body = await (await get(app, '/v1/cohorts')).json();
+    expect(body.cohorts).toEqual(['FT-UG-Y1']);
+    expect((await get(app, '/v1/cohorts', INGEST)).status).toBe(401);
+  });
+
+  it('serves the dashboard with a strict CSP', async () => {
+    const { app } = setup();
+    const res = await app.request('/dashboard');
+    expect(res.status).toBe(200);
+    const csp = res.headers.get('content-security-policy')!;
+    expect(csp).toContain("script-src 'self'");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).not.toContain('unsafe-inline');
+    expect((await app.request('/dashboard/app.js')).headers.get('content-type')).toContain('javascript');
   });
 });
