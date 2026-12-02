@@ -15,7 +15,9 @@ import { mountFederated } from './federatedRoutes';
 import type { ModelStore } from './modelStore';
 import { openSecAgg, type SecAggCoordinator } from './secagg';
 import { mountSecAgg } from './secaggRoutes';
-import { mountGateway } from './gateway';
+import { keyConfigHex, mountGateway } from './gateway';
+import { mountTransparencyLog, openTransparencyLog, type TransparencyLog } from './translog';
+import { modelEntry } from '../../src/core/transparency';
 
 export const MAX_BATCH = 10;
 
@@ -42,6 +44,8 @@ export interface AppDeps {
   models: ModelStore;
   /** Secure aggregation coordinator. Defaults to an in-memory one (fine for tests; pass a persistent one in production). */
   secagg?: SecAggCoordinator;
+  /** Transparency log. Defaults to an in-memory one when LOG_KEY is set (pass a persistent one in production). */
+  log?: TransparencyLog;
   now?: () => Date;
   /** How to identify a client for rate limiting. Never stored or logged. */
   clientKey?: (c: Context) => string;
@@ -72,8 +76,20 @@ export const socketAddress = (c: Context) =>
   // @hono/node-server exposes the Node request as env.incoming
   (c.env as { incoming?: { socket?: { remoteAddress?: string } } })?.incoming?.socket?.remoteAddress ?? 'unknown';
 
-export function createApp({ config, store, models, secagg: secaggIn, now = () => new Date(), clientKey }: AppDeps) {
+export function createApp({ config, store, models, secagg: secaggIn, log: logIn, now = () => new Date(), clientKey }: AppDeps) {
   const secagg = secaggIn ?? openSecAgg(':memory:', { config, models, now });
+  const log = config.logKey
+    ? (logIn ?? openTransparencyLog(':memory:', { secretKey: config.logKey, witnesses: config.logWitnessKeys, now }))
+    : null;
+  /** Put what phones may be asked to trust into the log. Idempotent; run before anything is served from it. */
+  const syncLog = () => {
+    if (!log) return;
+    log.append(modelEntry(models.active(), 'active'));
+    const cand = models.candidate();
+    if (cand) log.append(modelEntry(cand, 'candidate'));
+    if (config.ohttpKey) log.append({ type: 'ohttp-key', keyConfig: keyConfigHex(config.ohttpKey) });
+  };
+  syncLog();
   const outerKeyOf =
     clientKey ??
     ((c: Context) =>
@@ -174,9 +190,28 @@ export function createApp({ config, store, models, secagg: secaggIn, now = () =>
     });
   });
 
+  if (log) {
+    // Candidates appear when a round ends; catch them on the requests phones and witnesses make anyway.
+    for (const p of ['/v1/model', '/v1/secagg/round', '/v1/log/*'])
+      app.use(p, async (_c, next) => {
+        syncLog();
+        await next();
+      });
+    mountTransparencyLog(app, log, async (c, next) => {
+      if (!allow(`log:${keyOf(c)}`, now().getTime())) return c.json({ error: 'rate limited' }, 429);
+      await next();
+    });
+    if (config.ohttpKey) {
+      const entry = { type: 'ohttp-key' as const, keyConfig: keyConfigHex(config.ohttpKey) };
+      // Phones that fetched the gateway key through the relay check it against the log before using it.
+      app.get('/v1/log/ohttp-key', (c) => c.json({ keyConfig: entry.keyConfig, log: log.proof(entry) }));
+    }
+  }
+
   mountSecAgg(app, {
     config,
     secagg,
+    log,
     // Inside a round, limit per participant token rather than per IP: many students share one campus NAT address.
     rateLimit: async (c, next) => {
       const token = c.req.header('x-round-token');
@@ -189,6 +224,7 @@ export function createApp({ config, store, models, secagg: secaggIn, now = () =>
     config,
     models,
     secagg,
+    log,
     rateLimit: async (c, next) => {
       if (!allowUpdates(keyOf(c), now().getTime())) return c.json({ error: 'rate limited' }, 429);
       await next();

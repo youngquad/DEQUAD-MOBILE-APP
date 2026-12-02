@@ -5,6 +5,8 @@ import type { Config } from './config';
 import { maybeRunRound, privacySummary, validateUpdate } from './federated';
 import type { ModelRecord, ModelStore } from './modelStore';
 import type { SecAggCoordinator } from './secagg';
+import type { TransparencyLog } from './translog';
+import { modelEntry } from '../../src/core/transparency';
 
 export const MAX_UPDATE_BATCH = 5;
 
@@ -12,7 +14,7 @@ const publicModel = (m: ModelRecord) => ({ version: m.version, weights: m.weight
 
 export function mountFederated(
   app: Hono,
-  opts: { config: Config; models: ModelStore; secagg: SecAggCoordinator; rateLimit: MiddlewareHandler },
+  opts: { config: Config; models: ModelStore; secagg: SecAggCoordinator; rateLimit: MiddlewareHandler; log?: TransparencyLog | null },
 ) {
   const { config, models } = opts;
   const anyKey = bearerAuth({ token: [...config.ingestKeys, ...config.staffKeys, ...config.adminKeys] });
@@ -26,12 +28,16 @@ export function mountFederated(
   app.get('/v1/model', anyKey, (c) => {
     c.header('cache-control', 'no-store');
     const cand = models.candidate();
+    const active = models.active();
+    const audit = cand && opts.secagg.auditWanted(cand.version) ? cand : null;
     return c.json({
-      ...publicModel(models.active()),
+      ...publicModel(active),
+      // Proof that this exact model is in the public log, cosigned by witnesses.
+      ...(opts.log ? { log: opts.log.proof(modelEntry(active, 'active')) } : {}),
       dp: { clipNorm: config.flClipNorm, noiseMultiplier: config.flNoiseMultiplier },
       aggregation: config.flMode,
       // While a candidate is being audited, phones score it privately on their own data.
-      ...(cand && opts.secagg.auditWanted(cand.version) ? { audit: publicModel(cand) } : {}),
+      ...(audit ? { audit: publicModel(audit), ...(opts.log ? { auditLog: opts.log.proof(modelEntry(audit, 'candidate')) } : {}) } : {}),
     });
   });
 
@@ -83,6 +89,7 @@ export function mountFederated(
       history: models.history(20),
       privacy: privacySummary(config),
       aggregation: opts.secagg.status(),
+      transparency: opts.log ? opts.log.status() : null,
       fairness: candidate
         ? { report: opts.secagg.fairnessReport(candidate.version), auditing: opts.secagg.auditWanted(candidate.version) }
         : null,

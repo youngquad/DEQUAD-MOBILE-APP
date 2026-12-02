@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Alert, StyleSheet, Text, TextInput, View } from 'react-native';
 import { eventCost, inWindow, spentNow, WINDOW_DAYS, type LedgerEvent } from '../../core/ledger';
 import type { Consent } from '../../core/engine';
 import { PRIVACY_BUDGET, useStore } from '../../state/store';
 import { OHTTP_RELAY } from '../../state/serverHttp';
+import { forkEvidence, LOG_TRUST } from '../../state/transparency';
 import { AUTHORITY_PK, TRIGGER_ENDPOINT } from '../../state/upload';
 import { Body, Button, Card, colors, H2, Screen, Subtitle, Title, ToggleRow } from '../../ui/components';
 
@@ -20,6 +21,10 @@ export default function Privacy() {
     if (r.ok) setCode('');
     else setEnrolMsg(r.error);
   };
+  const [fork, setFork] = useState<string | null>(null);
+  useEffect(() => {
+    forkEvidence().then(setFork);
+  }, [state.model.version]);
   const set = (k: keyof Consent) => (v: boolean) => dispatch({ type: 'setConsent', consent: { ...state.consent, [k]: v } });
 
   return (
@@ -105,6 +110,21 @@ export default function Privacy() {
           </Body>
         ) : null}
       </Card>
+
+      {LOG_TRUST ? (
+        <Card>
+          <H2>Public log</H2>
+          <Body>
+            {fork
+              ? 'Warning: this phone was shown two different versions of the public log. It has stopped trusting new models and kept the evidence.'
+              : `This phone only uses models and round keys that appear in a public log, checked by ${LOG_TRUST.threshold} of ${LOG_TRUST.witnesses.length} independent witnesses.`}
+          </Body>
+          <Body muted>
+            So the university can’t quietly give your phone a different model or key from everyone else’s, which could be
+            used to single you out. Anyone can read the log and check it.
+          </Body>
+        </Card>
+      ) : null}
 
       {AUTHORITY_PK && state.consent.federatedLearning ? (
         <Card>
@@ -202,7 +222,9 @@ function PrivacyBudget({ events, heldBack }: { events: LedgerEvent[]; heldBack: 
       <View
         accessibilityRole="progressbar"
         accessibilityLabel="Privacy budget used"
-        accessibilityValue={{ min: 0, max: PRIVACY_BUDGET, now: Math.round(spent.epsilon * 10) / 10 }}
+        aria-valuemin={0}
+        aria-valuemax={PRIVACY_BUDGET}
+        aria-valuenow={Math.round(spent.epsilon * 10) / 10}
         style={styles.meter}
       >
         <View style={[styles.meterFill, { width: `${used * 100}%`, backgroundColor: used >= 0.9 ? colors.notice : colors.primary }]} />

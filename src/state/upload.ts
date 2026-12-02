@@ -16,6 +16,8 @@ import { isValidModel, safeDpPolicy, type DpConfig } from '../core/federated';
 import type { RiskModel } from '../core/risk';
 import type { FederatedUpdate, NudgeTrigger } from '../core/types';
 import { serverRequest } from './serverHttp';
+import { checkLogged } from './transparency';
+import { modelEntry, type LogProof } from '../core/transparency';
 import type { OutboxItem } from './store';
 
 export const TRIGGER_ENDPOINT = process.env.EXPO_PUBLIC_TRIGGER_ENDPOINT?.replace(/\/+$/, '') || null;
@@ -78,10 +80,21 @@ export async function fetchModel(): Promise<{
   try {
     const res = await serverRequest('GET', '/v1/model', headers);
     if (!res || res.status !== 200 || !res.body) return null;
-    const body = res.body as { version?: unknown; weights?: unknown; dp?: unknown; aggregation?: unknown; audit?: unknown };
+    const body = res.body as {
+      version?: unknown;
+      weights?: unknown;
+      dp?: unknown;
+      aggregation?: unknown;
+      audit?: unknown;
+      log?: LogProof;
+      auditLog?: LogProof;
+    };
     const model = { version: body.version, weights: body.weights };
     if (!isValidModel(model)) return null;
-    const audit = isValidModel(body.audit) && body.audit.version > model.version ? body.audit : null;
+    // With a transparency log, use only models every auditor can see: never a one-off.
+    if ((await checkLogged(modelEntry(model, 'active'), body.log)) !== 'ok') return null;
+    let audit = isValidModel(body.audit) && body.audit.version > model.version ? body.audit : null;
+    if (audit && (await checkLogged(modelEntry(audit, 'candidate'), body.auditLog)) !== 'ok') audit = null;
     return { model, dp: safeDpPolicy(body.dp), aggregation: body.aggregation === 'secure' ? 'secure' : 'plain', audit };
   } catch {
     return null;

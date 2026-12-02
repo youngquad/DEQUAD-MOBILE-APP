@@ -52,6 +52,9 @@ UK universities already collect engagement data such as VLE logins, library swip
 | Learning | Static model, rarely retrained | Closed loop: intervention outcomes feed back into a contextual-bandit policy |
 | Fairness | Ad hoc or none | Automated subgroup audits and fairness constraints at training and decision time |
 | Student role | Monitored subject | Opt-in participant with a transparent on-device view of their own signals |
+| Privacy accounting | A one-off claim in a privacy notice | A live, per-student privacy budget: the phone tracks its own cumulative ε (Rényi DP accountant) and stops sharing at the cap |
+| Model governance | Vendor releases models; institution trusts them | Every model and key in a public, witness-cosigned transparency log (Certificate Transparency design); phones refuse anything not logged |
+| Fairness evidence | Audit on a central copy of student data | Federated fairness audit: phones test each candidate model on their own data; only noised, securely aggregated group counts reach staff before release |
 
 ### 2.2 Work packages and technical uncertainties
 
@@ -74,13 +77,19 @@ UK universities already collect engagement data such as VLE logins, library swip
 - Run continuous subgroup metrics (false-positive rate parity, equal opportunity) across protected and widening-participation characteristics, using privacy-preserving aggregate audits.
 - Calibrate per persona so that legitimately different engagement patterns (commuter, part-time, carers, neurodivergent students) are not treated as risk.
 - *Uncertainty:* can fairness be audited when the sensitive attributes themselves are minimised or held only on-device?
+- *Prototype already built:* a federated fairness audit. Before a candidate model is released, phones score it on their own labelled weeks. They add their share of distributed differential-privacy noise (sized so the honest phones alone protect everyone), and send per-group counts through secure aggregation. Staff see false- and true-positive rates per group with ranges that include the noise, and must explicitly acknowledge a failed audit to release a model. The open question for WP4 is how many phones and rounds are needed before the noise-aware ranges are narrow enough to detect a disparity that matters.
+
+**WP6 – Verifiable trust: privacy budgets and transparency (cross-cutting)**
+- **Per-student privacy budget.** Each phone runs a Rényi DP accountant over everything it shares and shows the student their cumulative privacy loss over 28 days, against a cap the institution can lower but never raise. This turns a policy promise into a mechanism.
+- **Transparency log.** Models, audit candidates, anonymous-credential round keys and the network-privacy gateway key are appended to an append-only Merkle log (RFC 9162). Independent witnesses (for example the students' union) cosign each checkpoint after checking consistency, and phones accept only logged, witnessed items. A model or key aimed at one student would leave public evidence instead of none.
+- *Uncertainty:* what budget gives useful learning and audits within a term (the prototype's noise ×1 setting fits about two model updates per student per 28 days), and can witnessing be run sustainably by student bodies? Both are inputs to sector standards: we will publish the accounting method, the log format and the audit protocol as an open specification, with the aim of contributing to Jisc / sector learning-analytics codes of practice.
 
 **WP5 – Trial, evaluation and ethics**
 - Run a staged trial with partner university/universities: shadow mode first, then a randomised or stepped-wedge intervention trial.
 - Get ethics approval, complete a DPIA, and co-design with the students' union.
 
 ### 2.3 Freedom to operate and prior art
-- Existing UK offers include institutional learner-analytics platforms and engagement-analytics vendors [list named competitors after a market scan]. State clearly that none combine on-device/federated processing, an intervention-learning loop and built-in fairness auditing.
+- Existing UK offers include institutional learner-analytics platforms and engagement-analytics vendors [list named competitors after a market scan]. State clearly that none combine on-device/federated processing, an intervention-learning loop and built-in fairness auditing, let alone per-student privacy accounting or a publicly verifiable model log.
 - Run a patent and literature search on federated learning in education, plus the bandits-for-intervention literature (e.g. mobile-health "just-in-time adaptive interventions"). Cite it to show awareness *and* the remaining gap.
 
 ---

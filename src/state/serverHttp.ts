@@ -16,8 +16,10 @@
  */
 import { fetch as expoFetch } from 'expo/fetch';
 import * as Crypto from 'expo-crypto';
-import { hexToBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { createOhttpTransport, decodeKeyConfigs, type KeyConfig } from '../core/ohttp';
+import { checkLogged, LOG_TRUST } from './transparency';
+import type { LogProof } from '../core/transparency';
 
 // Read here rather than imported from upload.ts, which imports this module.
 const TRIGGER_ENDPOINT = process.env.EXPO_PUBLIC_TRIGGER_ENDPOINT?.replace(/\/+$/, '') || null;
@@ -31,23 +33,39 @@ async function relayKeys(refresh: boolean): Promise<KeyConfig[]> {
   if (keyCache && !refresh) return keyCache;
   const res = await expoFetch(`${OHTTP_RELAY}/ohttp-keys`, { method: 'GET' });
   if (!res.ok) throw new Error('could not fetch OHTTP keys');
-  keyCache = decodeKeyConfigs(new Uint8Array(await res.arrayBuffer()));
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const configs = decodeKeyConfigs(bytes);
+  if (LOG_TRUST) await requireLoggedKey(bytes, configs);
+  keyCache = configs;
   return keyCache;
 }
 
-const transport =
-  OHTTP_RELAY && TRIGGER_ENDPOINT
-    ? createOhttpTransport({
-        relayUrl: `${OHTTP_RELAY}/ohttp`,
-        target: TRIGGER_ENDPOINT,
-        keys: relayKeys,
-        randomBytes: (n) => Crypto.getRandomBytes(n),
-        fetchBytes: async (url, init) => {
-          const res = await expoFetch(url, { method: init.method, headers: init.headers, body: init.body as Uint8Array<ArrayBuffer> | undefined });
-          return { status: res.status, contentType: res.headers.get('content-type'), bytes: new Uint8Array(await res.arrayBuffer()) };
-        },
-      })
-    : null;
+/**
+ * A fetched (unpinned) gateway key is used only if it is the one in the public log: a key made for one phone
+ * would let the gateway recognise that phone's requests. The check itself goes through the relay under the
+ * fetched key, so it tells the server nothing it couldn't already tell from the key.
+ */
+async function requireLoggedKey(bytes: Uint8Array, configs: KeyConfig[]) {
+  const r = await makeTransport(async () => configs)('GET', '/v1/log/ohttp-key', {}, undefined);
+  const b = r.body as { keyConfig?: string; log?: LogProof } | null;
+  const keyConfig = bytesToHex(bytes);
+  if (r.status !== 200 || b?.keyConfig !== keyConfig || (await checkLogged({ type: 'ohttp-key', keyConfig }, b?.log)) !== 'ok')
+    throw new Error('the gateway key is not in the public log');
+}
+
+const makeTransport = (keys: (refresh: boolean) => Promise<KeyConfig[]>) =>
+  createOhttpTransport({
+    relayUrl: `${OHTTP_RELAY}/ohttp`,
+    target: TRIGGER_ENDPOINT!,
+    keys,
+    randomBytes: (n) => Crypto.getRandomBytes(n),
+    fetchBytes: async (url, init) => {
+      const res = await expoFetch(url, { method: init.method, headers: init.headers, body: init.body as Uint8Array<ArrayBuffer> | undefined });
+      return { status: res.status, contentType: res.headers.get('content-type'), bytes: new Uint8Array(await res.arrayBuffer()) };
+    },
+  });
+
+const transport = OHTTP_RELAY && TRIGGER_ENDPOINT ? makeTransport(relayKeys) : null;
 
 export interface ServerResult {
   status: number;

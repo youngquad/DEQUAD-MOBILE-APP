@@ -64,6 +64,13 @@ export interface Config {
   auditRounds: number;
   /** Δ/σ for audit rounds: the noise each audit adds, as charged to phones' privacy ledgers. Phones refuse above 1. */
   auditNoiseRatio: number;
+  /**
+   * Transparency log signing key (Ed25519 secret, hex). When set, the server keeps a public append-only log of
+   * models, candidates, round slot keys and its OHTTP key, and hands phones inclusion proofs. Null = no log.
+   */
+  logKey: string | null;
+  /** Witnesses whose cosignatures the log accepts (Ed25519 public keys, hex). */
+  logWitnessKeys: string[];
   /** Per-source budget for POST /ohttp. All phones arrive from the relay's few addresses, so it must be large. */
   ohttpRateLimitPerMinute: number;
 }
@@ -108,6 +115,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const auditNoiseRatio = Number(env.AUDIT_NOISE_RATIO ?? MAX_AUDIT_RATIO);
   if (!(auditNoiseRatio > 0 && auditNoiseRatio <= MAX_AUDIT_RATIO))
     throw new Error(`AUDIT_NOISE_RATIO must be above 0 and at most ${MAX_AUDIT_RATIO} (phones refuse less noise).`);
+  const logKey = env.LOG_KEY?.trim().toLowerCase() || null;
+  if (logKey && !/^[0-9a-f]{64}$/.test(logKey)) throw new Error('LOG_KEY must be a 32-byte hex Ed25519 secret key.');
+  const logWitnessKeys = list(env.LOG_WITNESS_KEYS).map((k) => k.toLowerCase());
+  if (!logWitnessKeys.every((k) => /^[0-9a-f]{64}$/.test(k))) throw new Error('LOG_WITNESS_KEYS must be 32-byte hex Ed25519 public keys.');
+  if (env.WITNESS_KEY) throw new Error('WITNESS_KEY belongs to a witness: run it separately (npm run witness).');
   if (env.RELAY_GATEWAY_URL) throw new Error('RELAY_GATEWAY_URL belongs to the relay: run the OHTTP relay separately.');
   return {
     port: Number(env.PORT ?? 8787),
@@ -135,6 +147,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     secaggAuthorityKey,
     ohttpKey: ohttpSecret ? { keyId: ohttpKeyId, secretKey: ohttpSecret } : null,
     auditRounds: flMode === 'secure' ? auditRounds : 0,
+    logKey,
+    logWitnessKeys,
     auditNoiseRatio,
     ohttpRateLimitPerMinute: Number(env.OHTTP_RATE_LIMIT_PER_MINUTE ?? 20_000),
   };

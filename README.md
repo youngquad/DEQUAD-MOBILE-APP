@@ -23,10 +23,10 @@ ten weeks of a student whose routine starts to drift.
 
 | Proposal differentiator | Where | What it does |
 |---|---|---|
-| **Privacy-preserving edge AI** | `src/core/privacy.ts`, `src/core/federated.ts` | Weekly triggers go through k-ary randomised response (local differential privacy, ε split across fields). Null fields are randomised too, so "nothing to report" can't be told apart from a real report. The model learns through DP-FedAvg-style updates: clipped and Gaussian-noised gradients. Example counts are bucketed, and the server skips rounds with fewer than 20 clients. Optional secure aggregation (`src/core/secagg/`) means the server only sees each round's total, never one phone's update. With signed rounds (credentials from a separate enrolment authority, plus a consistency check), that holds even if the server lies. Each round uses a fresh anonymous credential (a blind BLS signature), so the server can't link a phone's rounds and the authority doesn't learn which rounds a phone joined. With an Oblivious HTTP relay run by a third party (`src/core/ohttp/`, RFC 9458), the server doesn't see phones' network addresses either. The secure RNG comes from `expo-crypto`. |
+| **Privacy-preserving edge AI** | `src/core/privacy.ts`, `src/core/federated.ts` | Weekly triggers go through k-ary randomised response (local differential privacy, ε split across fields). Null fields are randomised too, so "nothing to report" can't be told apart from a real report. The model learns through DP-FedAvg-style updates: clipped and Gaussian-noised gradients. Example counts are bucketed, and the server skips rounds with fewer than 20 clients. Optional secure aggregation (`src/core/secagg/`) means the server only sees each round's total, never one phone's update. With signed rounds (credentials from a separate enrolment authority, plus a consistency check), that holds even if the server lies. Each round uses a fresh anonymous credential (a blind BLS signature), so the server can't link a phone's rounds and the authority doesn't learn which rounds a phone joined. With an Oblivious HTTP relay run by a third party (`src/core/ohttp/`, RFC 9458), the server doesn't see phones' network addresses either. Each phone keeps a privacy budget ledger (`src/core/ledger.ts`, a Rényi DP accountant): it shows the student their total ε over 28 days and stops sharing at the cap. A public transparency log (`src/core/transparency/`, as in Certificate Transparency) with independent witnesses means phones only accept models and keys everyone else can see too. The secure RNG comes from `expo-crypto`. |
 | **Micro-behavioural signals** | `src/core/features.ts`, `src/core/drift.ts` | Submission-timing lead, peer-collaboration volume, help-seeking fragmentation (distinct services), self-reported mood, and study time. Each is scored as *adverse drift from the student's own baseline* (EWMA with a variance correction), not against cohort norms. |
 | **Closed-loop Next Best Action** | `src/core/bandit.ts` | A contextual Thompson-sampling bandit over five supportive interventions, learning from "did it help?" feedback. Safety gates: tutor contact needs both consent and an elevated band, and every intervention has a cool-down. |
-| **Bias auditing** | `src/core/fairness.ts`, `src/core/__tests__/simulation.test.ts` | Per-group FPR/TPR parity, with ratio thresholds *and* a two-proportion significance test. Small groups are suppressed. Declared personas widen what counts as "normal" (`personaTolerance`). |
+| **Bias auditing** | `src/core/fairness.ts`, `src/core/audit.ts`, `src/core/__tests__/simulation.test.ts` | Per-group FPR/TPR parity, with ratio thresholds *and* a two-proportion significance test. Small groups are suppressed. Declared personas widen what counts as "normal" (`personaTolerance`). Before a new model is released, phones audit it on their own data. Only noised, securely aggregated per-group counts reach staff (federated fairness audit with distributed DP). |
 
 The risk model (`src/core/risk.ts`) is a small logistic regression, so every flag can be explained to the student
 on the **My patterns** tab.
@@ -63,8 +63,9 @@ disengage mid-term. The run compares fixed cohort-wide thresholds (a "legacy das
 ## Not built yet (prototype limits)
 
 - The server (`server/`) has trigger ingestion, the staff dashboard and federated learning with approval by a
-  person. The fairness audit still runs offline (`src/core/fairness.ts`) and isn't yet wired into the approval
-  step.
+  person. In secure mode, each candidate gets a federated fairness audit before approval (`src/core/audit.ts`).
+  The noise means it needs rounds of a few hundred phones to give narrow ranges, so the trial-data audit
+  (`src/core/fairness.ts`) is still the main check for now.
 - No VLE/LMS integration: signals are self-logged or demo data. A real deployment would read them on-device via
   LTI/xAPI with consent.
 - No authentication, encrypted storage for the main local data (only secure-aggregation round secrets are
@@ -83,6 +84,9 @@ src/
   core/                Pure TypeScript engine – no React, fully unit-tested
     __tests__/         Unit tests + feasibility simulation
   core/ohttp/          Oblivious HTTP (RFC 9458): HPKE, Binary HTTP, client transport
+  core/transparency/   Merkle transparency log (RFC 9162 proofs), signed checkpoints, witness cosignatures
+  core/ledger.ts       Privacy budget ledger (Rényi DP accountant)
+  core/audit.ts        Federated fairness audit with distributed DP
   core/secagg/         Secure aggregation: Shamir, X25519/ChaCha20/Ed25519 (@noble), protocol, device certificates, anonymous credentials (blind BLS), wallet, phone session
   state/store.tsx      On-device state (AsyncStorage), weekly assessment, outbox
   state/secaggClient.ts  Encrypted round storage (expo-secure-store key) and networking for secure rounds

@@ -43,6 +43,7 @@ import {
 } from './upload';
 import { DEFAULT_DP, type DpConfig } from '../core/federated';
 import { auditContribution, type AuditContribution } from '../core/audit';
+import { LOG_TRUST } from './transparency';
 import { DEFAULT_BUDGET, emptyLedger, fits, record, updateRatio, type Ledger, type LedgerEvent } from '../core/ledger';
 
 /**
@@ -435,7 +436,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setIdentity(null);
     dispatch({ type: 'wipe' });
   }, []);
-  const policy = useMemo(() => ({ ...DEFAULT_CLIENT_POLICY, authorityPk: AUTHORITY_PK ?? undefined }), []);
+  const policy = useMemo(
+    () => ({ ...DEFAULT_CLIENT_POLICY, authorityPk: AUTHORITY_PK ?? undefined, logTrust: LOG_TRUST ?? undefined }),
+    [],
+  );
   const secaggChain = useRef<Promise<void>>(Promise.resolve());
   // An audit contribution goes first: while a candidate is being audited, the server runs no training rounds.
   const flItem = state.outbox.find((o) => o.kind === 'fairness_eval') ?? state.outbox.find((o) => o.kind === 'federated_update');

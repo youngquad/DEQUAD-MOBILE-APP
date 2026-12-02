@@ -12,6 +12,7 @@
  */
 import type { FederatedUpdate } from '../types';
 import { AUDIT_DIM, noisedAuditInput, type AuditContribution } from '../audit';
+import { verifyLogged } from '../transparency/log';
 import type { RandomBytes } from './crypto';
 import type { RoundCredential } from './tokens';
 import {
@@ -191,6 +192,13 @@ export async function step(
       case 'advertised': {
         const r = await fetchPhase('roster', 'Waiting for other devices to join');
         if (r.wait) return r.wait;
+        if (policy.authorityPk && policy.logTrust) {
+          // The slot key must be the one everyone can see in the public log, not one minted for this phone.
+          const k = r.body?.epochKey;
+          const entry = k && { type: 'slot-key' as const, epoch: k.epoch, slot: k.slot, pk: k.pk, sig: k.sig };
+          if (!entry || !verifyLogged(entry, r.body.epochKeyLog, policy.logTrust))
+            return goOn(session, WAIT.poll, 'Waiting for this round’s key to appear in the public log');
+        }
         const s = shareKeys(client, r.body, randomBytes, policy);
         return send(s.state, 'shares', s.message, 'Sharing keys');
       }

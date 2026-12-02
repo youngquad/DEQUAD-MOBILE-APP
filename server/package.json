@@ -13,7 +13,9 @@
     "authority:keygen": "tsx scripts/authority-keygen.ts",
     "enrol:codes": "tsx scripts/enrol-codes.ts",
     "relay": "tsx src/relay-main.ts",
-    "ohttp:keygen": "tsx scripts/ohttp-keygen.ts"
+    "ohttp:keygen": "tsx scripts/ohttp-keygen.ts",
+    "log:keygen": "tsx scripts/log-keygen.ts",
+    "witness": "tsx src/witness-main.ts"
   },
   "engines": {
     "node": ">=22.13"

@@ -37,6 +37,7 @@ import {
   type RoundCredential,
 } from '../../src/core/secagg/tokens';
 import { emptyWallet, refill, take, type Wallet } from '../../src/core/secagg/wallet';
+import { witnessOnce, witnessPublicKey, type WitnessState } from '../src/witness';
 
 const rb = (n: number) => new Uint8Array(nodeRandom(n));
 const AUTHORITY_SECRET = nodeRandom(32).toString('hex');
@@ -125,7 +126,9 @@ function aggregationServer(over: Partial<Config> = {}) {
     });
     return { status: res.status, body: await json(res) };
   };
-  return { app, models, secagg, call, tick: (s: number) => (clock += s * 1000) };
+  /** A fetch that reaches this app, for witnesses. */
+  const fetchApp = ((url: string, init?: RequestInit) => app.request(new URL(url).pathname + new URL(url).search, init)) as typeof fetch;
+  return { app, models, secagg, call, fetchApp, tick: (s: number) => (clock += s * 1000) };
 }
 
 /** A phone's wallet, filled from the authority over HTTP exactly as the app does. */
@@ -196,6 +199,41 @@ describe('anonymous credentials from the authority', () => {
     expect(dump).toContain('2026-12-02');
     for (const v of [id.cert.devicePk, pending.request.blinded, res.body.tokens[0].blindSig, cred.token.ekPk, cred.token.sig])
       expect(dump).not.toContain(v);
+  });
+});
+
+describe('signed rounds with a transparency log', () => {
+  it('phones wait until the round’s slot key is in a witnessed checkpoint, and every slot appears once', async () => {
+    const LOG = nodeRandom(32).toString('hex');
+    const W = nodeRandom(32).toString('hex');
+    const svc = enrolmentService();
+    const srv = aggregationServer({ logKey: LOG, logWitnessKeys: [witnessPublicKey(W)] });
+    const logPk = witnessPublicKey(LOG);
+    const witness = { logUrl: 'http://log.test', logPk, secretKey: W, fetch: srv.fetchApp };
+    let wstate = (await witnessOnce(witness, null)) as { ok: true; state: WitnessState };
+    expect(wstate.ok).toBe(true);
+    const http = { get: (p: string, t?: string) => srv.call('GET', p, undefined, t), post: (p: string, b: unknown, t?: string) => srv.call('POST', p, b, t) };
+    const policy = { minClients: 3, authorityPk: AUTHORITY_PK, now: new Date(NOW), logTrust: { logPk, witnesses: [witnessPublicKey(W)], threshold: 1 } };
+    const update = clientUpdate(DEFAULT_MODEL, [{ x: [1, 1, 1, 1, 1, 1, 1], y: 1 }], mulberry32(3))!;
+    const phones = await Promise.all(Array.from({ length: 5 }, async (_, i) => ({ creds: await walletFor(svc, await enrolPhone(svc)), session: newSession(`p${i}`) })));
+    const stepAll = async () => {
+      const out = [];
+      for (const p of phones) {
+        const r = await step(http, p.session, update, rb, policy, p.creds.wallet);
+        if (r.kind === 'continue') p.session = r.session;
+        out.push(r.status);
+      }
+      return out;
+    };
+    await stepAll(); // join
+    srv.tick(301); // advertising closes with 5 phones
+    expect(await stepAll()).toEqual(Array(5).fill('Waiting for this round’s key to appear in the public log'));
+    wstate = (await witnessOnce(witness, wstate.state)) as typeof wstate;
+    expect(wstate).toMatchObject({ ok: true, cosigned: true });
+    expect(await stepAll()).toEqual(Array(5).fill('Sharing keys'));
+    const entries = (await srv.call('GET', '/v1/log/entries?start=0&end=100')).body.entries;
+    expect(entries.filter((e: { type: string }) => e.type === 'slot-key')).toHaveLength(1);
+    expect(entries.filter((e: { type: string }) => e.type === 'model')).toHaveLength(1);
   });
 });
 

@@ -565,6 +565,18 @@ async function loadModel() {
         : 'the server sees each noised update and trims outliers',
     ),
   );
+  if (m.transparency) {
+    const t = m.transparency;
+    $('model-tiles').append(
+      tile(
+        'Public transparency log',
+        `${t.size} entries`,
+        t.problems.length
+          ? `⚠ ${t.problems.join('; ')}`
+          : `latest cosigned by ${t.cosignatures} of ${t.witnesses} independent witnesses; every model and round key appears once`,
+      ),
+    );
+  }
   renderSecureRounds(agg);
 
   const c = m.candidate;

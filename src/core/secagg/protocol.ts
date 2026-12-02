@@ -28,6 +28,7 @@
  * object so the phone can persist it between phases.
  */
 import { combine, MAX_SHARES, split, type Share } from './shamir';
+import type { LogTrust } from '../transparency/log';
 import {
   aadFor,
   agree,
@@ -124,6 +125,8 @@ export interface ClientPolicy {
   authorityPk?: string;
   /** Clock for certificate expiry checks. */
   now?: Date;
+  /** Transparency log trust: signed rounds then need proof that the round's slot key is publicly logged. */
+  logTrust?: LogTrust;
 }
 
 export const DEFAULT_CLIENT_POLICY: ClientPolicy = { minClients: 10 };

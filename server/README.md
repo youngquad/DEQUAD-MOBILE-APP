@@ -123,10 +123,10 @@ Measured in `test/federated.test.ts` (synthetic ground truth):
 - **Learning is slow and levels off.** Clipping and noise bias each update towards zero. In the test, the
   under-weighted mood signal moved from 0.80 to about 1.0 against a true 1.6. Fixes include larger rounds,
   adaptive clipping, or more examples per update. Tuning these is real R&D.
-- **The privacy guarantee is local and modest.** Noise ×1 gives an indicative ε ≈ 4.8 per update. That number
-  comes from the classic Gaussian bound, which is only proven below ε = 1, so treat it as a rough guide. There is
-  no privacy accountant across rounds yet. Secure aggregation (below) means the server only ever sees sums;
-  using that to lower the per-device noise is a separate decision (see "What it does not change").
+- **The privacy guarantee is local and modest.** Noise ×1 costs ε ≈ 11.7 per update at δ = 10⁻⁶, from the
+  Rényi DP accountant each phone runs (see "Privacy budget ledger" below). That counts the update as if the
+  server saw it on its own; secure aggregation (below) means it only ever sees sums, but using that to lower the
+  per-device noise is a separate decision (see "What it does not change").
 - Fake updates are limited, not prevented: the same device-attestation gap as for triggers applies.
 - A compromised server could still release harmful weights inside the allowed bounds. Signing models (for
   example with an offline key the app pins) would close that gap.
@@ -411,6 +411,122 @@ What it doesn't do:
 - **Within one round, requests are linkable** by the round token. They have to be: the server needs to know which
   messages belong to which participant.
 - **Cost.** Padding and encryption add about 1 KiB per small request, and one X25519 operation per request.
+
+## Accountability features
+
+Three features turn "trust us" into things a student, a regulator or an outside auditor can check. Each one is
+built from published standards and research, put together in a way we have not seen in student-support tools.
+
+### Privacy budget ledger (on the phone)
+
+`src/core/ledger.ts`. Each phone keeps its own ledger of every payload it lets out, and works out its **total**
+privacy loss over a rolling 28 days with a Rényi differential privacy (RDP) accountant (Mironov 2017; conversion
+to (ε, δ) by Canonne, Kamath & Steinke 2020, δ = 10⁻⁶):
+
+| Payload | Mechanism | ε on its own |
+|---|---|---|
+| Weekly trigger (ε = 3 randomised response) | pure ε-LDP | 3 |
+| Model update, noise ×1 (Δ = 2·clip) | Gaussian | 11.7 |
+| Model update, noise ×2 | Gaussian | 5.2 |
+| Fairness-audit contribution (Δ/σ = 1) | Gaussian | 5.2 |
+
+RDP composes far more tightly than adding ε values up: four noise-×1 updates cost about 28, not 47. Before
+anything is queued, the app checks that it fits the budget (default ε = 30 per 28 days; a build can set
+`EXPO_PUBLIC_PRIVACY_BUDGET` lower, never higher). Triggers are checked first, then the update. Anything that
+doesn't fit is held back, and the Privacy screen says so. The screen shows ε used against the budget, and what
+each recent payload cost.
+
+The accounting is deliberately pessimistic. It treats the server as seeing every payload on its own, takes no
+credit for secure aggregation or the crowd, and charges at queue time, even if an item is later discarded
+unsent. With the default settings a phone that shares both a weekly summary and a model update each week fits four
+summaries and two updates in any 28 days (ε ≈ 30), so it holds back about every other update. That is the honest
+cost of noise ×1. Raising the noise multiplier is the lever: at ×2 every update fits.
+
+`GET /v1/model/status` reports `privacy.epsilonPerUpdate` and `privacy.epsilonPerAudit` from the same code, so
+staff and students see the same number.
+
+### Federated fairness audit (before a candidate is released)
+
+`src/core/audit.ts`. The server never sees student data, so it can't test a new model for bias itself. Instead,
+while a candidate waits for review, the coordinator runs **audit rounds** (`purpose: 'audit'` in
+`GET /v1/secagg/round`), up to `AUDIT_ROUNDS` (default 3; secure mode only):
+
+1. `GET /v1/model` includes `audit: { version, weights }`, the candidate. Each consenting phone scores both the
+   candidate and the current model on its own most recent 8 labelled weeks. For each student group it belongs to
+   (all students, commuters, part-time or carers, neurodivergent, first in family), it counts weeks where the
+   student was fine and weeks where they were struggling, and how many of each the model flagged. That makes a
+   40-number vector of counts ÷ 8.
+2. The phone checks the round's noise level `sigma` is at least what its privacy ledger charged for
+   (Δ/σ ≤ 1, Δ = 4√5 covers any change to its data *and* its group memberships). Once it knows the round's size
+   n and threshold t, it adds Gaussian noise with σ/√H, where H = t − ⌈n/3⌉ + 1 is the number of phones
+   guaranteed to be both honest and in the final sum. The noise from the honest phones alone then gives the
+   released sum the full σ (**distributed differential privacy**), so no single phone carries all the noise.
+3. The vectors are combined with secure aggregation (signed, anonymous and over OHTTP, exactly like training
+   rounds). The server adds each round's sum to the candidate's report (`fairness_reports`) and tracks the noise
+   variance it has accumulated.
+4. Staff see per-group "flagged but fine" (false-positive) and "struggling and caught" (true-positive) rates for
+   the current model and the candidate. Each rate has a 95% range that includes both sampling error and the DP
+   noise. A group is marked `over_flagged` or `under_served` only if the candidate is outside the
+   four-fifths-style ratio limits against all students **and** the difference is statistically significant.
+   Groups with too little data say so.
+5. Promoting a candidate that failed returns 409 unless the admin adds `?acknowledge=fairness`. The dashboard
+   asks for a second confirmation.
+
+Each phone contributes at most once per candidate. Training rounds pause while audits run. The noise is real:
+with 12 phones per round, counts carry about ±100–125 weeks of noise. So audits need rounds of a few hundred phones,
+or several rounds, before the ranges are narrow enough to show differences. The report says how wide they are.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AUDIT_ROUNDS` | `3` | Audit rounds per candidate (0 = off) |
+| `AUDIT_NOISE_RATIO` | `1` | Δ/σ for audits (≤ 1; lower = more noise, cheaper for phones' budgets) |
+
+### Transparency log (so nobody gets a one-off model or key)
+
+`src/core/transparency/`, `src/translog.ts`, `src/witness.ts`. A server can undermine all of the above without
+breaking any signature, simply by showing **different things to different phones**. For example, it could send
+one student a model tuned to single them out, or give one phone a round key no one else has, so that phone's
+"anonymous" credentials identify it. This is the same split-view problem that Certificate Transparency solved
+for TLS certificates, and the log uses the same design (RFC 9162):
+
+- With `LOG_KEY` set, the server appends to an append-only Merkle log every released model and every candidate
+  sent out for audit (version and weights hash), every signed round's slot key (when the first phone joins), and
+  its OHTTP gateway key. After every append it signs a checkpoint (size, root, time).
+- **Witnesses**, run by someone other than the university (the students' union, the relay operator, an external
+  auditor), poll `GET /v1/log/checkpoint`. A witness checks the log's signature and a consistency proof
+  (`GET /v1/log/consistency`) that the new tree extends the last one it cosigned, then posts a cosignature
+  (`POST /v1/log/cosign`). If it ever sees a fork or a rollback, it raises an alarm and stops cosigning.
+- **Phones** built with `EXPO_PUBLIC_LOG_KEY` and `EXPO_PUBLIC_LOG_WITNESSES` only use a model, audit a
+  candidate, use a fetched OHTTP key, or join a signed round when they have an inclusion proof that the item is
+  in a checkpoint cosigned by enough of those witnesses (`EXPO_PUBLIC_LOG_WITNESS_THRESHOLD`, default all).
+  Proofs come with the data: `log` and `auditLog` in `GET /v1/model`, `epochKeyLog` in the round roster, and
+  `GET /v1/log/ohttp-key`. A phone never asks for a proof about something in particular, so asking reveals
+  nothing. Each phone remembers the largest checkpoint it accepted. If it is shown the same size with a
+  different root, it keeps that as evidence, stops trusting new items, and says so on the Privacy screen.
+- **Anyone** can download the log (`GET /v1/log/entries`) and check that each round slot has one key and each
+  model version one set of weights (`auditEntries`). The staff dashboard runs the same check.
+
+So targeting a student now needs a log entry every auditor can see, or a witness that lies, instead of nothing.
+Phones wait for a round's slot key to be cosigned before they share keys, so witnesses must poll faster than
+`SECAGG_PHASE_SECONDS`.
+
+```bash
+npm run log:keygen -- ./secrets/log.key           # LOG_KEY; prints EXPO_PUBLIC_LOG_KEY
+npm run log:keygen -- ./secrets/witness.key       # on the witness's own machine
+WITNESS_KEY=$(cat ./secrets/witness.key) WITNESS_LOG_URL=https://dequad.example.ac.uk \
+  WITNESS_LOG_PK=<log public key> npm run witness
+```
+
+| Variable | Where | Meaning |
+|---|---|---|
+| `LOG_KEY` | server | Log signing key (Ed25519 secret, hex). Unset = no log |
+| `LOG_WITNESS_KEYS` | server | Witness public keys whose cosignatures count |
+| `WITNESS_KEY`, `WITNESS_LOG_URL`, `WITNESS_LOG_PK` | witness | The witness's key, the log to watch, its pinned key |
+| `WITNESS_STATE_PATH`, `WITNESS_INTERVAL_SECONDS` | witness | Default `./data/witness.json`, 30 s |
+
+Limits: the log proves *what* phones were shown, not that it was good, so staff review and the fairness audit
+still matter. A witness that colludes with the server can cosign a split view. Use several independent witnesses
+and a threshold above one. The log server can refuse to log something, but then phones refuse it too.
 
 ## Privacy and security design
 
