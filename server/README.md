@@ -369,6 +369,12 @@ Design choices:
 - **Abuse limits move to the relay.** The relay rate-limits per client address (in memory, salted hashes, no
   logs). The gateway can't, so each request that comes through OHTTP is rate-limited on its own, plus a large
   per-address budget on `POST /ohttp` itself. Secure-aggregation messages are still limited per round token.
+- **Timing jitter.** Otherwise someone watching both sides of the relay could match requests by time. The relay
+  holds each request for a random time before forwarding it, and each reply for another before returning it. The
+  delays are exponentially distributed (memoryless, as in Poisson mix networks), mean `RELAY_JITTER_MEAN_MS`
+  (default 1 s) each way, capped at `RELAY_JITTER_MAX_MS` (default 5 s). Requests that arrive close together leave
+  in an unpredictable order. Random draws come from the OS CSPRNG, not `Math.random`. At most `RELAY_MAX_PENDING`
+  (default 1000) requests are held at once; more get `503`, so held requests can't exhaust memory.
 - **The relay forwards only the media type.** No cookies, user agent or forwarding headers reach the gateway.
   It passes back only encrypted replies and the gateway's key-problem reports.
 - **Separation is enforced at start-up.** The relay refuses to start with the server's or the authority's
@@ -384,11 +390,19 @@ Measured (`test/ohttp.test.ts`):
 | Gateway rotated its key | the phone refetches the config through the relay and retries once |
 | Encapsulated request for the dashboard or `/ohttp-keys`, or with a spoofed `X-Forwarded-For` | refused (403), or the header is dropped |
 | Gateway unreachable | the relay keeps serving its cached key config, and answers 502 to requests |
+| Jitter: 20,000 sampled delays (mean 1 s, cap 5 s) | mean within 4% of the expected 993 ms; none over the cap |
+| Jitter: one request | held before forwarding and again before replying |
+| Jitter: two requests arriving together | can reach the gateway in the opposite order |
+| Jitter: more requests held than allowed | `503` for the extra one; the held ones complete |
+| Browser run with default jitter, signed round of 10 phones | completes |
 
 What it doesn't do:
-- **Timing.** The relay forwards each request at once, so a party watching both sides of the relay could match
-  requests by time. A relay that batches or delays requests, and phones that send at random times, would help.
-  Secure-aggregation rounds already make phones act at roughly the same moments.
+- **Timing jitter helps only as much as traffic allows.** A delay hides a request among the others that pass
+  through the relay in the same few seconds. With little traffic, an observer of both sides can still match
+  requests. More students (or a relay shared with other services) gives more cover. Jitter also doesn't hide
+  *when* a phone is active: a phone that polls every 15 s during a round still shows that pattern at the relay.
+  It adds about 2 s per request on average (up to 10 s), which rounds' 5-minute phases absorb easily, but which
+  makes the app slower to report progress.
 - **Collusion.** If the relay operator and the university share logs, addresses can be linked to requests again.
   The relay is only worth running if someone independent runs it: for example a students' union, or a commercial
   OHTTP relay service.

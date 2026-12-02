@@ -8,7 +8,7 @@ import { loadConfig, type Config } from '../src/config';
 import { openStore } from '../src/db';
 import { openModelStore } from '../src/modelStore';
 import { openSecAgg } from '../src/secagg';
-import { createRelayApp, loadRelayConfig } from '../src/relay';
+import { createRelayApp, jitterDelay, loadRelayConfig } from '../src/relay';
 import { clientUpdate } from '../../src/core/federated';
 import { gaussian, mulberry32 } from '../../src/core/privacy';
 import { DEFAULT_MODEL, MODEL_DIM } from '../../src/core/risk';
@@ -48,7 +48,7 @@ function aggregationServer(over: Partial<Config> = {}, keyId = 1) {
 function relayFor(gateway: { app: { request: (u: string, i?: RequestInit) => Response | Promise<Response> } }) {
   const seen = { toGateway: [] as { headers: Record<string, string>; body: Uint8Array }[], fromGateway: [] as Uint8Array[] };
   const app = createRelayApp({
-    config: { ...loadRelayConfig({ RELAY_GATEWAY_URL: 'https://dequad.example.ac.uk/ohttp' }), rateLimitPerMinute: 1e6 },
+    config: { ...loadRelayConfig({ RELAY_GATEWAY_URL: 'https://dequad.example.ac.uk/ohttp' }), rateLimitPerMinute: 1e6, jitterMeanMs: 0 },
     clientKey: () => 'phone',
     fetch: async (url, init) => {
       if (init?.body) seen.toGateway.push({ headers: Object.fromEntries(new Headers(init.headers).entries()), body: new Uint8Array(init.body as ArrayBuffer) });
@@ -232,7 +232,7 @@ describe('OHTTP relay and gateway', () => {
     const srv = aggregationServer({ flMode: 'plain' });
     let up = true;
     const app = createRelayApp({
-      config: loadRelayConfig({ RELAY_GATEWAY_URL: 'https://dequad.example.ac.uk/ohttp' }),
+      config: { ...loadRelayConfig({ RELAY_GATEWAY_URL: 'https://dequad.example.ac.uk/ohttp' }), jitterMeanMs: 0 },
       clientKey: () => 'x',
       fetch: async (u, init) => (up ? srv.app.request(new URL(u).pathname, init) : Promise.reject(new Error('down'))),
     });
@@ -249,5 +249,71 @@ describe('OHTTP relay and gateway', () => {
     expect(() => loadRelayConfig({ RELAY_GATEWAY_URL: 'https://g/ohttp', INGEST_KEYS: 'x' })).toThrow(/must not share/);
     expect(() => loadRelayConfig({ RELAY_GATEWAY_URL: 'https://g/ohttp', OHTTP_KEY: 'x' })).toThrow(/must not share/);
     expect(() => loadConfig({ INGEST_KEYS: 'i', STAFF_KEYS: 's', RELAY_GATEWAY_URL: 'https://g/ohttp' })).toThrow(/separately/);
+  });
+});
+
+describe('relay timing jitter', () => {
+  const ohttpPost = (app: ReturnType<typeof createRelayApp>, tag: number) =>
+    app.request('/ohttp', { method: 'POST', headers: { 'content-type': 'message/ohttp-req' }, body: new Uint8Array([tag]) });
+  const gatewayStub = (log: string[]) => async (_u: string, init?: RequestInit) => {
+    log.push(`gateway got ${new Uint8Array(init!.body as ArrayBuffer)[0]}`);
+    return new Response(new Uint8Array([1]), { headers: { 'content-type': 'message/ohttp-res' } });
+  };
+
+  it('delays are exponential with the configured mean, capped, and off at 0', () => {
+    const samples = Array.from({ length: 20_000 }, () => jitterDelay(1000, 5000, Math.random()));
+    const mean = samples.reduce((a, b) => a + b, 0) / samples.length;
+    // The cap trims the mean to 1000·(1 − e^−5) ≈ 993 ms.
+    expect(mean).toBeGreaterThan(993 * 0.96);
+    expect(mean).toBeLessThan(993 * 1.04);
+    expect(Math.max(...samples)).toBeLessThanOrEqual(5000);
+    expect(jitterDelay(0, 5000, 0.9)).toBe(0);
+    expect(loadRelayConfig({ RELAY_GATEWAY_URL: 'https://g/ohttp' })).toMatchObject({ jitterMeanMs: 1000, jitterMaxMs: 5000 });
+  });
+
+  it('holds each request before forwarding it and each reply before returning it', async () => {
+    const log: string[] = [];
+    const app = createRelayApp({
+      config: loadRelayConfig({ RELAY_GATEWAY_URL: 'https://g/ohttp' }),
+      clientKey: () => 'x',
+      fetch: gatewayStub(log),
+      uniform: () => 0.5,
+      sleep: async (ms) => void log.push(`wait ${Math.round(ms)}`),
+    });
+    expect((await ohttpPost(app, 7)).status).toBe(200);
+    // ln 2 × 1000 ms ≈ 693 ms each way.
+    expect(log).toEqual(['wait 693', 'gateway got 7', 'wait 693']);
+  });
+
+  it('requests that arrive close together can leave in a different order', async () => {
+    const log: string[] = [];
+    const draws = [0.99, 0.01, 0.01, 0.01];
+    const app = createRelayApp({
+      config: { ...loadRelayConfig({ RELAY_GATEWAY_URL: 'https://g/ohttp' }), jitterMeanMs: 20, jitterMaxMs: 200 },
+      clientKey: () => 'x',
+      fetch: gatewayStub(log),
+      uniform: () => draws.shift() ?? 0.5,
+    });
+    await Promise.all([ohttpPost(app, 1), ohttpPost(app, 2)]);
+    expect(log).toEqual(['gateway got 2', 'gateway got 1']);
+  });
+
+  it('refuses new requests when too many are being held', async () => {
+    const release: (() => void)[] = [];
+    const app = createRelayApp({
+      config: { ...loadRelayConfig({ RELAY_GATEWAY_URL: 'https://g/ohttp' }), maxPending: 2 },
+      clientKey: () => 'x',
+      fetch: gatewayStub([]),
+      sleep: () => new Promise<void>((r) => release.push(r)),
+    });
+    const held = [ohttpPost(app, 1), ohttpPost(app, 2)];
+    await new Promise((r) => setTimeout(r, 10));
+    expect((await ohttpPost(app, 3)).status).toBe(503);
+    // Let the held ones through (two waits each).
+    for (let i = 0; i < 20 && release.length; i++) {
+      release.splice(0).forEach((r) => r());
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect((await Promise.all(held)).map((r) => r.status)).toEqual([200, 200]);
   });
 });
