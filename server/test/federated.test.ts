@@ -63,6 +63,7 @@ describe('model distribution', () => {
       version: 1,
       weights: DEFAULT_MODEL.weights,
       dp: { clipNorm: 1, noiseMultiplier: 1 },
+      aggregation: 'plain',
     });
     expect((await app.request('/v1/model')).status).toBe(401);
   });

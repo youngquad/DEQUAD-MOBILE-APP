@@ -460,6 +460,70 @@ const WEIGHT_LABELS = [
   'Changes lasting > 1 week',
 ];
 
+const PHASE_LABELS = {
+  advertise: 'Phones joining',
+  share: 'Exchanging keys',
+  masked: 'Collecting masked updates',
+  unmask: 'Unmasking the total',
+};
+
+function secureRoundTile(agg, candidate, tile, progressBar) {
+  const cur = agg.current;
+  if (!cur) {
+    return tile('Secure round', '—', candidate ? 'paused until the candidate is reviewed' : 'opens when a phone next checks in');
+  }
+  // Progress within the phase: how many of the phones expected at this step have done it.
+  const [done, of] = {
+    advertise: [cur.joined, agg.maxClients],
+    share: [cur.sharedKeys, cur.joined],
+    masked: [cur.sentUpdates, cur.sharedKeys],
+    unmask: [cur.helpedUnmask, cur.sentUpdates],
+  }[cur.phase];
+  const mins = Math.ceil(cur.secondsLeft / 60);
+  return tile(
+    `Secure round: ${PHASE_LABELS[cur.phase] ?? cur.phase}`,
+    `${done} / ${of}`,
+    cur.phase === 'advertise'
+      ? `needs at least ${agg.minClients}; closes in about ${mins} min`
+      : `needs at least ${cur.threshold}; this step closes in about ${mins} min`,
+    progressBar(done, of),
+  );
+}
+
+function renderSecureRounds(agg) {
+  const box = $('secure-rounds');
+  box.hidden = !agg || agg.mode !== 'secure' || agg.recent.length === 0;
+  if (box.hidden) return;
+  $('secure-rounds-table').replaceChildren(
+    el(
+      'table',
+      {},
+      el('caption', {}, 'Phones taking part at each step. A round needs more than half of the phones that joined to stay to the end.'),
+      el(
+        'thead',
+        {},
+        el('tr', {}, el('th', {}, 'Outcome'), el('th', { class: 'num' }, 'Joined'), el('th', { class: 'num' }, 'Shared keys'), el('th', { class: 'num' }, 'Sent updates'), el('th', { class: 'num' }, 'Helped unmask'), el('th', {}, 'Note')),
+      ),
+      el(
+        'tbody',
+        {},
+        ...agg.recent.map((r) =>
+          el(
+            'tr',
+            {},
+            el('td', {}, r.outcome === 'done' ? (r.resultVersion ? `Built v${r.resultVersion}` : 'Completed') : 'Cancelled'),
+            el('td', { class: 'num' }, String(r.joined ?? 0)),
+            el('td', { class: 'num' }, String(r.sharedKeys ?? 0)),
+            el('td', { class: 'num' }, String(r.sentUpdates ?? 0)),
+            el('td', { class: 'num' }, String(r.helpedUnmask ?? 0)),
+            el('td', {}, r.note ?? ''),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 async function loadModel() {
   let m;
   try {
@@ -467,24 +531,37 @@ async function loadModel() {
   } catch {
     return;
   }
-  const pending = m.pendingUpdates;
-  const progress = el('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(m.roundSize), 'aria-valuenow': String(pending) }, el('span'));
-  progress.firstChild.style.width = `${Math.min(100, (pending / m.roundSize) * 100)}%`;
+  const progressBar = (value, max) => {
+    const bar = el('div', { class: 'progress', role: 'progressbar', 'aria-valuemin': '0', 'aria-valuemax': String(max), 'aria-valuenow': String(value) }, el('span'));
+    bar.firstChild.style.width = `${Math.min(100, (value / max) * 100)}%`;
+    return bar;
+  };
   const tile = (label, value, detail, extra) =>
     el('div', { class: 'tile' }, el('div', { class: 'label' }, label), el('div', { class: 'value' }, value), el('div', { class: 'detail' }, detail), ...(extra ? [extra] : []));
+  const agg = m.aggregation;
+  const secure = agg?.mode === 'secure';
   $('model-tiles').replaceChildren(
     tile('Version on phones', `v${m.active.version}`, m.active.parentVersion ? `released from ${m.active.clients} updates` : 'initial hand-set weights'),
-    tile(
+    secure ? secureRoundTile(agg, m.candidate, tile, progressBar) : tile(
       'Updates towards next round',
-      `${pending} / ${m.roundSize}`,
+      `${m.pendingUpdates} / ${m.roundSize}`,
       m.candidate ? 'paused until the candidate is reviewed' : 'a candidate is built automatically when full',
-      progress,
+      progressBar(m.pendingUpdates, m.roundSize),
     ),
     tile('Privacy per update', `ε ≈ ${m.privacy.indicativeEpsilonPerUpdate}`, `noise ×${m.privacy.noiseMultiplier}, clip ${m.privacy.clipNorm} (indicative)`),
+    tile(
+      'How updates are combined',
+      secure ? 'Secure sum' : 'Robust mean',
+      secure
+        ? 'secure aggregation: the server only sees each round’s total, never one phone’s update'
+        : 'the server sees each noised update and trims outliers',
+    ),
   );
+  renderSecureRounds(agg);
 
   const c = m.candidate;
   $('candidate').hidden = !c;
+  $('candidate-secure-note').hidden = !(c && (c.note ?? '').startsWith('Secure aggregation'));
   if (c) {
     $('candidate-meta').textContent = `v${c.version}, built from ${c.clients} updates to v${c.parentVersion}. Total change (step size): ${c.stepNorm.toFixed(3)}.`;
     $('candidate-table').replaceChildren(

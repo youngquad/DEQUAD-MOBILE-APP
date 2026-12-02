@@ -32,9 +32,11 @@ EXPO_PUBLIC_TRIGGER_ENDPOINT=https://triggers.example.ac.uk EXPO_PUBLIC_INGEST_K
 | `GET /v1/cohorts/:cohort/weeks/:isoWeek/summary` | staff key | Debiased estimates, with 95% confidence intervals, of risk bands, main factors and chosen interventions. |
 | `GET /v1/cohorts/:cohort/trend?weeks=8` | staff key | Week-by-week estimated share of students in the "elevated" and "emerging" bands. Unpublished weeks are marked, not skipped. |
 | `GET /v1/cohorts` | staff key | Cohorts that have met the reporting threshold at least once (smaller ones aren't listed). |
-| `GET /v1/model` | ingest, staff or admin key | Active model `{version, weights, dp}` for apps to download. |
-| `POST /v1/model-updates` | ingest key | Body `{ "updates": [FederatedUpdate, …] }`, 1–5 items. `202`, or `409 {activeVersion}` if computed against an old model. |
-| `GET /v1/model/status` | staff or admin key | Active model, candidate, updates waiting, version history and privacy settings. |
+| `GET /v1/model` | ingest, staff or admin key | Active model `{version, weights, dp, aggregation}` for apps to download. `aggregation` is `plain` or `secure`. |
+| `POST /v1/model-updates` | ingest key | Plain mode only (`410` in secure mode). Body `{ "updates": [FederatedUpdate, …] }`, 1–5 items. `202`, or `409 {activeVersion}` if computed against an old model. |
+| `GET /v1/secagg/round` | ingest key | Secure mode: the round to join, `{round: {id, phase, modelVersion, dim, secondsLeft}}` or `{round: null}`. |
+| `POST /v1/secagg/rounds/:id/advertise` · `GET …/roster` · `POST …/shares` · `GET …/inbox` · `POST …/masked` · `GET …/survivors` · `POST …/unmask` | ingest key + `x-round-token` | The four phases of a secure aggregation round (see below). `425` means "not yet, poll again"; `410` means the round has moved on without you. |
+| `GET /v1/model/status` | staff or admin key | Active model, candidate, updates waiting, version history, privacy settings, and secure-round progress (counts only). |
 | `POST /v1/model/candidates/:v/promote` · `/reject` | admin key | Release or reject the candidate. |
 | `GET /healthz` | none | Liveness check. |
 | `GET /dashboard` | page is public, data needs a staff key | Staff dashboard (see below). |
@@ -118,11 +120,76 @@ Measured in `test/federated.test.ts` (synthetic ground truth):
   adaptive clipping, or more examples per update. Tuning these is real R&D.
 - **The privacy guarantee is local and modest.** Noise ×1 gives an indicative ε ≈ 4.8 per update. That number
   comes from the classic Gaussian bound, which is only proven below ε = 1, so treat it as a rough guide. There is
-  no privacy accountant across rounds yet. Secure aggregation (so the server only ever sees the sum) would allow
-  much less noise per device for the same protection, and is the natural next step.
+  no privacy accountant across rounds yet. Secure aggregation (below) means the server only ever sees sums;
+  using that to lower the per-device noise is a separate decision (see "What it does not change").
 - Fake updates are limited, not prevented: the same device-attestation gap as for triggers applies.
 - A compromised server could still release harmful weights inside the allowed bounds. Signing models (for
   example with an offline key the app pins) would close that gap.
+
+## Secure aggregation (`FL_MODE=secure`)
+
+With `FL_MODE=secure` the server **never sees an individual phone's update, only the total for each round**. It
+implements the protocol of Bonawitz et al. (CCS 2017, honest-but-curious version). The shared code is in
+`src/core/secagg/`, the server coordinator is `src/secagg.ts`, and the app side is `src/state/secaggClient.ts`.
+
+How a round works (each phase waits up to `SECAGG_PHASE_SECONDS`, default 300):
+
+1. **Join.** Phones that have an update for the current model version send two fresh X25519 public keys. The
+   round closes when `FL_ROUND_SIZE` phones have joined (at most 255), or at the deadline. Fewer than
+   `SECAGG_MIN_CLIENTS` (default 20, never below 10) cancels it.
+2. **Share keys.** Each phone splits its masking secret, and a fresh self-mask seed, into Shamir shares (more
+   than half are needed to rebuild either). It sends each other phone one share pair, encrypted with
+   ChaCha20-Poly1305 under a key only those two phones can derive. The server relays them but can't read them.
+3. **Masked update.** Each phone adds masks to its (already noised) update. One mask is agreed with each other
+   phone and cancels in the sum; one is its own self mask. What the server receives looks uniformly random.
+4. **Unmask.** For each phone that sent an update, the others reveal a share of its self mask. For each phone
+   that dropped out after step 2, they reveal a share of its masking secret, so its pairwise masks can be removed.
+   A phone **never reveals both for the same peer**, and refuses if asked to unmask for a different set of
+   survivors. The server then has the exact sum of the survivors' updates, divides it by their count, and applies
+   it with the same step-size and weight checks as plain mode, producing a candidate for admin review.
+
+Rounds tolerate phones dropping out at any point, as long as more than half of those that joined stay to the
+end. Phones must be online during the round: the app takes part while it's open, polling every 15 seconds, and
+keeps its round secrets encrypted at rest under a key in the device keychain (`expo-secure-store`). After a
+round, the server deletes every key, share and masked input it held and keeps only the counts shown on the
+dashboard. Each update appears in at most one completed sum; if a round is cancelled the phone retries the same
+update in a later round (up to 3 times), which is safe because a cancelled round reveals nothing.
+
+Measured in `test/secagg.test.ts` and `src/core/__tests__/secagg.test.ts`:
+
+| Check | Result |
+|---|---|
+| 12 phones; 10 with one dropping out after sharing keys and two after sending updates | candidate equals the mean of the survivors' updates exactly (to 4 d.p.) |
+| Too few phones join, or more than half vanish mid-round | round cancelled, nothing revealed, new round opens |
+| Tampered or misaddressed share; unsafe roster (low threshold, duplicate keys); unmask request for a different survivor set | refused by the phone |
+| One phone adds a huge value to its masked update | sum is outside what honest phones can produce, so the candidate is auto-rejected |
+| One phone in 12 shifts its update by the maximum the clamp allows | intercept moves ≈ 0.3 (trimmed mean in plain mode: ≈ 0.06 with four such attackers in 50) |
+| The real web app as one of 10 phones against a running server | completes all four phases; candidate built from all 10 |
+
+**The trade-off, which is a governance decision:** the trimmed-mean defence against fake updates needs to see
+individual updates, which secure aggregation hides. In secure mode a phone that ignores the protocol's ±8
+clamp can push the candidate by up to the step limit (`FL_MAX_STEP_NORM`) per round. Gross tampering is
+caught, admin review still applies, and the dashboard warns when a candidate was built this way, but this is
+weaker than plain mode. Closing the gap needs per-update range proofs or a secure robust aggregation protocol
+(R&D, not engineering). That's why secure mode is opt-in and `plain` is the default.
+
+**Threat model and limits:**
+- **Honest-but-curious server.** It is assumed to run the protocol as written. A server that actively lies
+  (for example, telling different phones different survivor sets, or inventing phones) needs the malicious
+  variant of the protocol: signatures on every message plus a consistency round. Not built.
+- **Sybils.** The ingest key ships in the app, so an attacker could join a round with many fake phones. If fake
+  phones are more than half of a round, together with the server they could rebuild a real phone's secrets.
+  Device attestation (as above for triggers) is the fix.
+- **What it does not change.** Each update still carries the same local noise (×1), so the per-update ε shown is
+  unchanged and conservative. Secure aggregation would justify **less** noise per phone (distributed DP, where
+  the noise in the sum, not each update, gives the guarantee). That changes the privacy budget, so it's a
+  decision for the ethics/DPIA process, not a code default.
+- **Prototype cryptography.** The primitives come from the audited `@noble` libraries, but this protocol code
+  has not been independently reviewed. Get a security review before using it with real student data.
+- Cost per phone in a round of 100 (measured): about 20 KB up and 36 KB down, and about 0.25 s of crypto on a
+  laptop. Expect a few seconds on a phone (not yet measured on a device). It runs on the JavaScript thread, so it
+  may cause a brief stutter; moving it off the UI thread is a to-do. A round is limited to 255 phones (the size
+  of the Shamir field).
 
 ## Privacy and security design
 

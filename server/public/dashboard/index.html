@@ -112,6 +112,10 @@
             <h3>Candidate awaiting review</h3>
             <p class="muted" id="candidate-meta"></p>
             <div class="table-wrap" id="candidate-table"></div>
+            <p class="notice small-note" id="candidate-secure-note" hidden>
+              Built with secure aggregation, so the server could not screen out individual extreme updates. A single
+              misbehaving phone can move it by up to the step limit. Look at the size of the change before approving.
+            </p>
             <p class="muted small-note">
               The server never sees student data, so it can’t test the candidate itself. Before approving, check it against
               the fairness audit on consented trial data.
@@ -122,6 +126,10 @@
               <span id="decision-msg" class="error" role="status"></span>
             </div>
           </div>
+          <details id="secure-rounds" hidden>
+            <summary>Recent secure aggregation rounds</summary>
+            <div class="table-wrap" id="secure-rounds-table"></div>
+          </details>
           <details>
             <summary>Version history and privacy settings</summary>
             <div class="table-wrap" id="model-history"></div>

@@ -4,6 +4,7 @@ import { bodyLimit } from 'hono/body-limit';
 import type { Config } from './config';
 import { maybeRunRound, privacySummary, validateUpdate } from './federated';
 import type { ModelRecord, ModelStore } from './modelStore';
+import type { SecAggCoordinator } from './secagg';
 
 export const MAX_UPDATE_BATCH = 5;
 
@@ -11,7 +12,7 @@ const publicModel = (m: ModelRecord) => ({ version: m.version, weights: m.weight
 
 export function mountFederated(
   app: Hono,
-  opts: { config: Config; models: ModelStore; rateLimit: MiddlewareHandler },
+  opts: { config: Config; models: ModelStore; secagg: SecAggCoordinator; rateLimit: MiddlewareHandler },
 ) {
   const { config, models } = opts;
   const anyKey = bearerAuth({ token: [...config.ingestKeys, ...config.staffKeys, ...config.adminKeys] });
@@ -27,6 +28,7 @@ export function mountFederated(
     return c.json({
       ...publicModel(models.active()),
       dp: { clipNorm: config.flClipNorm, noiseMultiplier: config.flNoiseMultiplier },
+      aggregation: config.flMode,
     });
   });
 
@@ -37,6 +39,8 @@ export function mountFederated(
     ingest,
     opts.rateLimit,
     async (c) => {
+      if (config.flMode === 'secure')
+        return c.json({ error: 'this server only accepts updates through secure aggregation (/v1/secagg)' }, 410);
       let body: unknown;
       try {
         body = await c.req.json();
@@ -75,6 +79,7 @@ export function mountFederated(
       promotionEnabled: config.adminKeys.length > 0,
       history: models.history(20),
       privacy: privacySummary(config),
+      aggregation: opts.secagg.status(),
     });
   });
 
@@ -89,7 +94,7 @@ export function mountFederated(
       } else {
         models.setStatus(version, 'rejected', 'Rejected by admin');
         // Updates collected while this candidate waited still target the active model, so the next round can use them.
-        maybeRunRound(models, config);
+        if (config.flMode === 'plain') maybeRunRound(models, config);
       }
       return c.json({ ok: true, active: publicModel(models.active()) });
     });

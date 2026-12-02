@@ -130,6 +130,7 @@ UK universities already collect engagement data such as VLE logins, library swip
 | Risk | Likelihood / Impact | Mitigation |
 |---|---|---|
 | Federated model underperforms centralised baseline | Medium / High | Benchmark early in WP1; hybrid fallback using aggregate-only server features |
+| Secure aggregation hides individual updates, which weakens defences against poisoned updates | Medium / Medium | Prototype keeps it as a switch with human approval of every model; WP1 evaluates secure robust aggregation and device attestation |
 | Low student opt-in | Medium / High | Co-design with SU; clear student-facing value (self-insight, support finder) |
 | Ethics approval delays trial | Medium / Medium | Start ethics/DPIA in month 1; shadow-mode phase needs lower approval |
 | Intervention causes harm or distress | Low / High | Only supportive interventions; human-in-the-loop; stop rules; wellbeing escalation pathway |

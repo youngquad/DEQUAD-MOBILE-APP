@@ -1,0 +1,152 @@
+/**
+ * The phone's side of a secure aggregation round, as a resumable state machine.
+ *
+ * `step` does one network exchange and returns the next session to persist,
+ * how long to wait, and a short status for the UI. The app calls it again
+ * after the wait, so a round survives the app being backgrounded or restarted
+ * (as long as the phone comes back before the phase deadline; if it doesn't,
+ * the round carries on without it and the update is retried in a later round).
+ *
+ * Platform-free: networking and randomness are injected, so the same code is
+ * exercised against the real server in tests.
+ */
+import type { FederatedUpdate } from '../types';
+import type { RandomBytes } from './crypto';
+import {
+  advertise,
+  maskedInput,
+  shareKeys,
+  unmask,
+  DEFAULT_CLIENT_POLICY,
+  type ClientPolicy,
+  type ClientState,
+} from './protocol';
+
+export interface HttpResult {
+  status: number;
+  body: any;
+}
+/** Resolve to null on a network error. `token` goes in the `x-round-token` header. */
+export interface Http {
+  get(path: string, token?: string): Promise<HttpResult | null>;
+  post(path: string, body: unknown, token?: string): Promise<HttpResult | null>;
+}
+
+export interface Session {
+  /** The outbox item (noised update) this session is trying to contribute. */
+  outboxId: string;
+  attempts: number;
+  roundId?: string;
+  token?: string;
+  client?: ClientState;
+  /** A message computed and saved but not yet acknowledged by the server. */
+  outgoing?: { path: string; body: unknown };
+}
+
+export type StepResult =
+  | { kind: 'continue'; session: Session; waitMs: number; status: string }
+  /** Our part is finished: remove the update from the outbox. */
+  | { kind: 'done'; status: string }
+  /** Give up on this update. */
+  | { kind: 'drop'; status: string }
+  /** The server has moved to a newer model: refresh it; this update is obsolete. */
+  | { kind: 'stale'; status: string };
+
+export const MAX_ATTEMPTS = 3;
+export const WAIT = { now: 0, poll: 15_000, retry: 60_000, idle: 15 * 60_000 };
+
+export function newSession(outboxId: string): Session {
+  return { outboxId, attempts: 0 };
+}
+
+const goOn = (session: Session, waitMs: number, status: string): StepResult => ({ kind: 'continue', session, waitMs, status });
+
+export async function step(
+  http: Http,
+  session: Session,
+  update: FederatedUpdate,
+  randomBytes: RandomBytes,
+  policy: ClientPolicy = DEFAULT_CLIENT_POLICY,
+): Promise<StepResult> {
+  /** This round is over for us without a result; try a fresh round later (a failed round reveals nothing). */
+  const restart = (status: string): StepResult =>
+    session.attempts + 1 >= MAX_ATTEMPTS
+      ? { kind: 'drop', status: `${status}. Gave up after ${MAX_ATTEMPTS} rounds.` }
+      : goOn({ outboxId: session.outboxId, attempts: session.attempts + 1 }, WAIT.retry, status);
+
+  // 1. Deliver anything already computed.
+  if (session.outgoing) {
+    const r = await http.post(session.outgoing.path, session.outgoing.body, session.token);
+    if (!r) return goOn(session, WAIT.retry, 'Offline; will retry');
+    if (r.status === 201 || r.status === 409) {
+      const next = { ...session, outgoing: undefined };
+      return next.client?.phase === 'unmasked'
+        ? { kind: 'done', status: 'Your update was combined with other devices’ updates' }
+        : goOn(next, WAIT.now, 'Sent');
+    }
+    if (r.status === 404 || r.status === 410) return restart('The round ended without this device');
+    if (r.status === 422) return restart('The server refused a message');
+    return goOn(session, WAIT.retry, 'Server busy; will retry');
+  }
+
+  // 2. Join a round.
+  if (!session.roundId || !session.client) {
+    const r = await http.get('/v1/secagg/round');
+    if (!r || r.status !== 200) return goOn(session, WAIT.retry, 'Server unreachable; will retry');
+    const round = r.body?.round as
+      | { id: string; phase: string; modelVersion: number; dim: number; secondsLeft: number }
+      | null;
+    if (!round) return goOn(session, WAIT.idle, 'No round open right now');
+    if (round.modelVersion > update.modelVersion) return { kind: 'stale', status: 'A newer model is available' };
+    if (round.modelVersion < update.modelVersion) return goOn(session, WAIT.idle, 'Waiting for the server to catch up');
+    if (round.dim !== update.delta.length) return { kind: 'drop', status: 'Model shape mismatch' };
+    if (round.phase !== 'advertise') return goOn(session, WAIT.retry, 'A round is in progress; waiting for the next one');
+    const a = advertise(round.id, round.dim, randomBytes);
+    const j = await http.post(`/v1/secagg/rounds/${round.id}/advertise`, a.message);
+    if (!j || j.status !== 201) return goOn(session, WAIT.retry, 'Could not join; will retry');
+    a.state.index = j.body.index;
+    return goOn({ ...session, roundId: round.id, token: j.body.token, client: a.state }, WAIT.now, 'Joined a round');
+  }
+
+  // 3. Advance through the protocol.
+  const base = `/v1/secagg/rounds/${session.roundId}`;
+  const fetchPhase = async (path: string, waiting: string) => {
+    const r = await http.get(`${base}/${path}`, session.token);
+    if (!r) return { wait: goOn(session, WAIT.retry, 'Offline; will retry') };
+    if (r.status === 425) return { wait: goOn(session, WAIT.poll, waiting) };
+    if (r.status === 404 || r.status === 410) return { wait: restart('The round ended without this device') };
+    if (r.status !== 200) return { wait: goOn(session, WAIT.retry, 'Server busy; will retry') };
+    return { body: r.body };
+  };
+  const send = (client: ClientState, path: string, body: unknown, status: string) =>
+    goOn({ ...session, client, outgoing: { path: `${base}/${path}`, body } }, WAIT.now, status);
+
+  const client = session.client;
+  try {
+    switch (client.phase) {
+      case 'advertised': {
+        const r = await fetchPhase('roster', 'Waiting for other devices to join');
+        if (r.wait) return r.wait;
+        const s = shareKeys(client, r.body, randomBytes, policy);
+        return send(s.state, 'shares', s.message, 'Sharing keys');
+      }
+      case 'shared': {
+        const r = await fetchPhase('inbox', 'Waiting for other devices to share keys');
+        if (r.wait) return r.wait;
+        const m = maskedInput(client, r.body, update.delta);
+        return send(m.state, 'masked', m.message, 'Sending masked update');
+      }
+      case 'masked': {
+        const r = await fetchPhase('survivors', 'Waiting for other devices’ updates');
+        if (r.wait) return r.wait;
+        const u = unmask(client, r.body.u3);
+        return send(u.state, 'unmask', u.message, 'Helping to unmask the total');
+      }
+      case 'unmasked':
+        return { kind: 'done', status: 'Your update was combined with other devices’ updates' };
+    }
+  } catch (e) {
+    // The protocol refused something (unsafe roster, bad share, too few devices): leave this round.
+    return restart(`Left the round: ${(e as Error).message}`);
+  }
+}

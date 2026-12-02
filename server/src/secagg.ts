@@ -1,0 +1,479 @@
+/**
+ * Secure aggregation coordinator (FL_MODE=secure).
+ *
+ * Runs the four-phase protocol in src/core/secagg between phones that are
+ * online at the same time. The server relays encrypted shares it cannot read,
+ * and at the end learns only the SUM of the participants' noised updates,
+ * which becomes a candidate model for admin review as in plain mode.
+ *
+ * Phase deadlines are checked lazily on every request (no background timers),
+ * so the coordinator works the same under tests, one process, or a restart.
+ *
+ * Stored per round, and deleted when the round ends: public keys, encrypted
+ * shares, masked inputs and unmask responses, plus a random per-round token
+ * hash used to tell participants apart. No device ID, IP or account.
+ */
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { applyMeanUpdate } from '../../src/core/federated';
+import { MODEL_DIM } from '../../src/core/risk';
+import { CLAMP, decode } from '../../src/core/secagg/encoding';
+import { unmaskSum, type RosterEntry, type UnmaskMessage } from '../../src/core/secagg/protocol';
+import type { Config } from './config';
+import { recordRoundResult } from './federated';
+import type { ModelStore } from './modelStore';
+
+export type Phase = 'advertise' | 'share' | 'masked' | 'unmask' | 'done' | 'failed';
+const OPEN_PHASES: Phase[] = ['advertise', 'share', 'masked', 'unmask'];
+const ORDER: Phase[] = ['advertise', 'share', 'masked', 'unmask', 'done'];
+
+/** nonce (12) + plaintext (from, to, s share 32, b share 32) + tag (16), hex. */
+export const SHARE_CT_HEX_LENGTH = 2 * (12 + 2 + 64 + 16);
+const HEX32 = /^[0-9a-f]{64}$/;
+
+export interface Reply {
+  status: 200 | 201 | 400 | 404 | 409 | 410 | 422 | 425;
+  body: Record<string, unknown>;
+}
+const ok = (body: Record<string, unknown>, status: 200 | 201 = 200): Reply => ({ status, body });
+const err = (status: Reply['status'], error: string, extra: Record<string, unknown> = {}): Reply => ({
+  status,
+  body: { error, ...extra },
+});
+
+interface RoundRow {
+  id: string;
+  model_version: number;
+  phase: Phase;
+  threshold: number | null;
+  deadline: number;
+  note: string | null;
+  result_version: number | null;
+  u1: number | null;
+  u2: number | null;
+  u3: number | null;
+  responders: number | null;
+}
+interface ClientRow {
+  idx: number;
+  c_pk: string;
+  s_pk: string;
+  shared: number;
+  masked: string | null;
+  unmask: string | null;
+}
+
+export interface SecAggCoordinator {
+  /** The round apps should join, opening one if none is running and no candidate awaits review. */
+  current(): Reply;
+  advertise(roundId: string, body: unknown): Reply;
+  roster(roundId: string, token: string): Reply;
+  submitShares(roundId: string, token: string, body: unknown): Reply;
+  inbox(roundId: string, token: string): Reply;
+  submitMasked(roundId: string, token: string, body: unknown): Reply;
+  survivors(roundId: string, token: string): Reply;
+  submitUnmask(roundId: string, token: string, body: unknown): Reply;
+  status(): { recent: Record<string, unknown>[]; [key: string]: unknown };
+  close(): void;
+}
+
+const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
+const exactKeys = (o: unknown, keys: string[]) =>
+  typeof o === 'object' &&
+  o !== null &&
+  !Array.isArray(o) &&
+  Object.keys(o).length === keys.length &&
+  keys.every((k) => k in (o as object));
+
+export function openSecAgg(
+  path: string,
+  deps: { config: Config; models: ModelStore; now: () => Date },
+): SecAggCoordinator {
+  const { config, models } = deps;
+  const nowMs = () => deps.now().getTime();
+  const phaseMs = config.secaggPhaseSeconds * 1000;
+
+  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS secagg_rounds (
+      id             TEXT PRIMARY KEY,
+      model_version  INTEGER NOT NULL,
+      phase          TEXT NOT NULL,
+      threshold      INTEGER,
+      deadline       INTEGER NOT NULL,
+      note           TEXT,
+      result_version INTEGER,
+      u1 INTEGER, u2 INTEGER, u3 INTEGER, responders INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS secagg_clients (
+      round_id   TEXT NOT NULL,
+      idx        INTEGER NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      c_pk       TEXT NOT NULL,
+      s_pk       TEXT NOT NULL,
+      shared     INTEGER NOT NULL DEFAULT 0,
+      masked     TEXT,
+      unmask     TEXT,
+      PRIMARY KEY (round_id, idx)
+    );
+    CREATE TABLE IF NOT EXISTS secagg_shares (
+      round_id TEXT NOT NULL,
+      from_idx INTEGER NOT NULL,
+      to_idx   INTEGER NOT NULL,
+      ct       TEXT NOT NULL,
+      PRIMARY KEY (round_id, from_idx, to_idx)
+    );
+  `);
+
+  const q = {
+    round: db.prepare('SELECT * FROM secagg_rounds WHERE id = ?'),
+    openRound: db.prepare(
+      `SELECT * FROM secagg_rounds WHERE phase IN ('advertise','share','masked','unmask') ORDER BY rowid DESC LIMIT 1`,
+    ),
+    recent: db.prepare('SELECT * FROM secagg_rounds ORDER BY rowid DESC LIMIT ?'),
+    insertRound: db.prepare(
+      `INSERT INTO secagg_rounds (id, model_version, phase, deadline) VALUES (?, ?, 'advertise', ?)`,
+    ),
+    setPhase: db.prepare('UPDATE secagg_rounds SET phase = ?, deadline = ?, threshold = COALESCE(?, threshold) WHERE id = ?'),
+    finish: db.prepare(
+      'UPDATE secagg_rounds SET phase = ?, note = ?, result_version = ?, u1 = ?, u2 = ?, u3 = ?, responders = ? WHERE id = ?',
+    ),
+    clients: db.prepare('SELECT idx, c_pk, s_pk, shared, masked, unmask FROM secagg_clients WHERE round_id = ? ORDER BY idx'),
+    clientByToken: db.prepare(
+      'SELECT idx, c_pk, s_pk, shared, masked, unmask FROM secagg_clients WHERE round_id = ? AND token_hash = ?',
+    ),
+    insertClient: db.prepare(
+      'INSERT INTO secagg_clients (round_id, idx, token_hash, c_pk, s_pk) VALUES (?, ?, ?, ?, ?)',
+    ),
+    setShared: db.prepare('UPDATE secagg_clients SET shared = 1 WHERE round_id = ? AND idx = ?'),
+    setMasked: db.prepare('UPDATE secagg_clients SET masked = ? WHERE round_id = ? AND idx = ?'),
+    setUnmask: db.prepare('UPDATE secagg_clients SET unmask = ? WHERE round_id = ? AND idx = ?'),
+    insertShare: db.prepare('INSERT INTO secagg_shares (round_id, from_idx, to_idx, ct) VALUES (?, ?, ?, ?)'),
+    inbox: db.prepare(
+      `SELECT s.from_idx AS from_idx, s.ct AS ct FROM secagg_shares s
+         JOIN secagg_clients c ON c.round_id = s.round_id AND c.idx = s.from_idx AND c.shared = 1
+        WHERE s.round_id = ? AND s.to_idx = ? ORDER BY s.from_idx`,
+    ),
+    wipeClients: db.prepare('DELETE FROM secagg_clients WHERE round_id = ?'),
+    wipeShares: db.prepare('DELETE FROM secagg_shares WHERE round_id = ?'),
+  };
+
+  const tx = <T>(fn: () => T): T => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const r = fn();
+      db.exec('COMMIT');
+      return r;
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  };
+
+  const getRound = (id: string) => (q.round.get(id) as unknown as RoundRow | undefined) ?? null;
+  const clientsOf = (id: string) => q.clients.all(id) as unknown as ClientRow[];
+  const sets = (id: string) => {
+    const all = clientsOf(id);
+    const u2 = all.filter((c) => c.shared);
+    const u3 = u2.filter((c) => c.masked !== null);
+    const responders = u3.filter((c) => c.unmask !== null);
+    return { all, u2, u3, responders };
+  };
+
+  /** End a round and delete everything it held except the counts. */
+  function close(r: RoundRow, phase: 'done' | 'failed', note: string, resultVersion: number | null = null) {
+    const s = sets(r.id);
+    tx(() => {
+      q.finish.run(phase, note, resultVersion, s.all.length, s.u2.length, s.u3.length, s.responders.length, r.id);
+      q.wipeShares.run(r.id);
+      q.wipeClients.run(r.id);
+    });
+  }
+
+  function complete(r: RoundRow) {
+    const s = sets(r.id);
+    const roster: RosterEntry[] = s.all.map((c) => ({ index: c.idx, cPk: c.c_pk, sPk: c.s_pk }));
+    let mean: number[];
+    try {
+      const sum = unmaskSum({
+        roundId: r.id,
+        dim: MODEL_DIM,
+        threshold: r.threshold!,
+        roster,
+        u2: s.u2.map((c) => c.idx),
+        u3: s.u3.map((c) => c.idx),
+        masked: new Map(s.u3.map((c) => [c.idx, JSON.parse(c.masked!) as number[]])),
+        responses: new Map(s.responders.map((c) => [c.idx, JSON.parse(c.unmask!) as UnmaskMessage])),
+      });
+      mean = decode(sum).map((x) => x / s.u3.length);
+    } catch (e) {
+      return close(r, 'failed', `Unmasking failed: ${(e as Error).message}`);
+    }
+    const active = models.active();
+    if (models.candidate()) return close(r, 'failed', 'A candidate is already awaiting review');
+    // Honest clients clamp every coordinate to ±CLAMP, so a mean outside that means someone sent garbage.
+    const result = mean.some((x) => Math.abs(x) > CLAMP)
+      ? ({ ok: false, reason: 'aggregate is outside the range honest clients can produce', clients: s.u3.length } as const)
+      : applyMeanUpdate({ version: active.version, weights: active.weights }, mean, s.u3.length, {
+          learningRate: config.flLearningRate,
+          trim: 0,
+          maxStepNorm: config.flMaxStepNorm,
+          maxAbsWeight: 10,
+        });
+    const outcome = recordRoundResult(models, active, result, 'Secure aggregation. ');
+    const version = outcome.ran ? ('candidate' in outcome ? outcome.candidate : outcome.rejected).version : null;
+    close(r, 'done', result.ok ? 'Candidate created' : `Rejected: ${result.reason}`, version);
+  }
+
+  /**
+   * Move a round forward if its phase is complete or its deadline has passed.
+   * Everything here is synchronous, so requests in one process cannot interleave.
+   * (No outer transaction: completing a round writes to the model store's own connection.)
+   */
+  function advance(id: string): RoundRow | null {
+    for (let guard = 0; guard < 6; guard++) {
+      const r = getRound(id);
+      if (!r || !OPEN_PHASES.includes(r.phase)) return r;
+      if (r.model_version !== models.active().version) {
+        close(r, 'failed', 'The shared model changed during the round');
+        continue;
+      }
+      const s = sets(r.id);
+      const expired = nowMs() >= r.deadline;
+      const next = nowMs() + phaseMs;
+      const t = r.threshold ?? 0;
+      if (r.phase === 'advertise') {
+        if (s.all.length < config.roundSize && !expired) return r;
+        if (s.all.length < config.secaggMinClients) {
+          close(r, 'failed', `Only ${s.all.length} devices joined (minimum ${config.secaggMinClients})`);
+          continue;
+        }
+        q.setPhase.run('share', next, Math.floor(s.all.length / 2) + 1, r.id);
+      } else if (r.phase === 'share') {
+        if (s.u2.length < s.all.length && !expired) return r;
+        if (s.u2.length < t) close(r, 'failed', `Too many devices left before sharing keys (${s.u2.length} < ${t})`);
+        else q.setPhase.run('masked', next, null, r.id);
+      } else if (r.phase === 'masked') {
+        if (s.u3.length < s.u2.length && !expired) return r;
+        if (s.u3.length < t) close(r, 'failed', `Too many devices left before sending updates (${s.u3.length} < ${t})`);
+        else q.setPhase.run('unmask', next, null, r.id);
+      } else if (r.phase === 'unmask') {
+        if (s.responders.length < s.u3.length && !expired) return r;
+        if (s.responders.length < t) close(r, 'failed', `Too few devices helped unmask (${s.responders.length} < ${t})`);
+        else complete(r);
+      }
+    }
+    return getRound(id);
+  }
+
+  /** Load a round for a participant request: advance it, then authenticate the token. */
+  function forClient(roundId: string, token: string) {
+    const r = advance(roundId);
+    if (!r) return { error: err(404, 'no such round') };
+    if (!OPEN_PHASES.includes(r.phase)) return { error: err(410, `round is ${r.phase}`, { phase: r.phase }) };
+    const me = token ? (q.clientByToken.get(roundId, hashToken(token)) as unknown as ClientRow | undefined) : undefined;
+    if (!me) return { error: err(404, 'unknown participant') };
+    return { r, me };
+  }
+  const tooEarly = (r: RoundRow) => err(425, 'not yet', { phase: r.phase });
+  const before = (r: RoundRow, phase: Phase) => ORDER.indexOf(r.phase) < ORDER.indexOf(phase);
+
+  return {
+    current() {
+      if (config.flMode !== 'secure') return ok({ round: null, reason: 'secure aggregation is off' });
+      let open = q.openRound.get() as unknown as RoundRow | undefined;
+      if (open) {
+        const r = advance(open.id);
+        open = r && OPEN_PHASES.includes(r.phase) ? r : undefined;
+      }
+      if (!open) {
+        if (models.candidate()) return ok({ round: null, reason: 'a candidate model is awaiting review' });
+        const id = randomUUID();
+        q.insertRound.run(id, models.active().version, nowMs() + phaseMs);
+        open = getRound(id)!;
+      }
+      return ok({
+        round: {
+          id: open.id,
+          phase: open.phase,
+          modelVersion: open.model_version,
+          dim: MODEL_DIM,
+          secondsLeft: Math.max(0, Math.round((open.deadline - nowMs()) / 1000)),
+        },
+      });
+    },
+
+    advertise(roundId, body) {
+      const r = advance(roundId);
+      if (!r) return err(404, 'no such round');
+      if (r.phase !== 'advertise') return err(410, 'round is no longer accepting devices', { phase: r.phase });
+      if (!exactKeys(body, ['cPk', 'sPk'])) return err(422, 'body must be exactly { cPk, sPk }');
+      const { cPk, sPk } = body as { cPk: unknown; sPk: unknown };
+      if (typeof cPk !== 'string' || typeof sPk !== 'string' || !HEX32.test(cPk) || !HEX32.test(sPk) || cPk === sPk)
+        return err(422, 'cPk and sPk must be distinct 32-byte hex keys');
+      const token = randomBytes(24).toString('base64url');
+      const res = tx(() => {
+        const all = clientsOf(roundId);
+        if (all.length >= config.roundSize) return null;
+        if (all.some((c) => [c.c_pk, c.s_pk].some((k) => k === cPk || k === sPk))) return 'dup' as const;
+        const index = all.length + 1;
+        q.insertClient.run(roundId, index, hashToken(token), cPk, sPk);
+        return index;
+      });
+      if (res === 'dup') return err(409, 'keys already used in this round');
+      if (res === null) return err(410, 'round is full', { phase: 'share' });
+      advance(roundId); // the round may now be full
+      return ok({ index: res, token }, 201);
+    },
+
+    roster(roundId, token) {
+      const c = forClient(roundId, token);
+      if (c.error) return c.error;
+      if (before(c.r, 'share')) return tooEarly(c.r);
+      return ok({
+        threshold: c.r.threshold,
+        clients: clientsOf(roundId).map((x) => ({ index: x.idx, cPk: x.c_pk, sPk: x.s_pk })),
+      });
+    },
+
+    submitShares(roundId, token, body) {
+      const c = forClient(roundId, token);
+      if (c.error) return c.error;
+      if (c.r.phase !== 'share') return before(c.r, 'share') ? tooEarly(c.r) : err(410, 'sharing has closed', { phase: c.r.phase });
+      if (c.me.shared) return err(409, 'already submitted');
+      if (!exactKeys(body, ['shares']) || !Array.isArray((body as { shares: unknown }).shares))
+        return err(422, 'body must be exactly { shares: [...] }');
+      const shares = (body as { shares: unknown[] }).shares;
+      const peers = clientsOf(roundId).map((x) => x.idx).filter((i) => i !== c.me.idx);
+      const seen = new Set<number>();
+      for (const s of shares) {
+        if (!exactKeys(s, ['to', 'ct'])) return err(422, 'each share must be exactly { to, ct }');
+        const { to, ct } = s as { to: unknown; ct: unknown };
+        if (typeof to !== 'number' || !peers.includes(to) || seen.has(to)) return err(422, 'shares must go to each other device exactly once');
+        if (typeof ct !== 'string' || ct.length !== SHARE_CT_HEX_LENGTH || !/^[0-9a-f]+$/.test(ct))
+          return err(422, 'malformed ciphertext');
+        seen.add(to);
+      }
+      if (seen.size !== peers.length) return err(422, 'shares must go to each other device exactly once');
+      tx(() => {
+        for (const s of shares as { to: number; ct: string }[]) q.insertShare.run(roundId, c.me.idx, s.to, s.ct);
+        q.setShared.run(roundId, c.me.idx);
+      });
+      advance(roundId);
+      return ok({ accepted: true }, 201);
+    },
+
+    inbox(roundId, token) {
+      const c = forClient(roundId, token);
+      if (c.error) return c.error;
+      if (before(c.r, 'masked')) return tooEarly(c.r);
+      if (!c.me.shared) return err(410, 'you did not share keys in time');
+      const u2 = clientsOf(roundId).filter((x) => x.shared).map((x) => x.idx);
+      const shares = (q.inbox.all(roundId, c.me.idx) as { from_idx: number; ct: string }[]).map((s) => ({
+        from: s.from_idx,
+        ct: s.ct,
+      }));
+      return ok({ u2, shares });
+    },
+
+    submitMasked(roundId, token, body) {
+      const c = forClient(roundId, token);
+      if (c.error) return c.error;
+      if (c.r.phase !== 'masked') return before(c.r, 'masked') ? tooEarly(c.r) : err(410, 'updates have closed', { phase: c.r.phase });
+      if (!c.me.shared) return err(410, 'you did not share keys in time');
+      if (c.me.masked !== null) return err(409, 'already submitted');
+      const m = (body as { masked?: unknown })?.masked;
+      if (
+        !exactKeys(body, ['masked']) ||
+        !Array.isArray(m) ||
+        m.length !== MODEL_DIM ||
+        !m.every((v) => Number.isInteger(v) && v >= 0 && v < 2 ** 32)
+      )
+        return err(422, `masked must be ${MODEL_DIM} unsigned 32-bit integers`);
+      q.setMasked.run(JSON.stringify(m), roundId, c.me.idx);
+      advance(roundId);
+      return ok({ accepted: true }, 201);
+    },
+
+    survivors(roundId, token) {
+      const c = forClient(roundId, token);
+      if (c.error) return c.error;
+      if (before(c.r, 'unmask')) return tooEarly(c.r);
+      if (c.me.masked === null) return err(410, 'you did not send an update in time');
+      return ok({ u3: sets(roundId).u3.map((x) => x.idx) });
+    },
+
+    submitUnmask(roundId, token, body) {
+      const c = forClient(roundId, token);
+      if (c.error) return c.error;
+      if (c.r.phase !== 'unmask') return before(c.r, 'unmask') ? tooEarly(c.r) : err(410, 'unmasking has closed');
+      if (c.me.masked === null) return err(410, 'you did not send an update in time');
+      if (c.me.unmask !== null) return err(409, 'already submitted');
+      const s = sets(roundId);
+      const u3 = s.u3.map((x) => x.idx);
+      const dropped = s.u2.map((x) => x.idx).filter((i) => !u3.includes(i));
+      if (!exactKeys(body, ['bShares', 'sShares'])) return err(422, 'body must be exactly { bShares, sShares }');
+      const { bShares, sShares } = body as { bShares: unknown; sShares: unknown };
+      const check = (list: unknown, expected: number[]) =>
+        Array.isArray(list) &&
+        list.length === expected.length &&
+        list.every((x) => exactKeys(x, ['of', 'share']) && typeof x.share === 'string' && HEX32.test(x.share)) &&
+        expected.every((i) => (list as { of: unknown }[]).some((x) => x.of === i));
+      // Exactly one b share per survivor and one s share per dropout: the server may never get both for anyone.
+      if (!check(bShares, u3) || !check(sShares, dropped))
+        return err(422, 'shares must cover exactly the survivors (b) and the dropouts (s)');
+      q.setUnmask.run(JSON.stringify({ bShares, sShares }), roundId, c.me.idx);
+      advance(roundId);
+      return ok({ accepted: true }, 201);
+    },
+
+    status() {
+      const cur = q.openRound.get() as unknown as RoundRow | undefined;
+      const live = cur ? advance(cur.id) : null;
+      const counts =
+        live && OPEN_PHASES.includes(live.phase)
+          ? (() => {
+              const s = sets(live.id);
+              return {
+                phase: live.phase,
+                modelVersion: live.model_version,
+                joined: s.all.length,
+                sharedKeys: s.u2.length,
+                sentUpdates: s.u3.length,
+                helpedUnmask: s.responders.length,
+                threshold: live.threshold,
+                secondsLeft: Math.max(0, Math.round((live.deadline - nowMs()) / 1000)),
+              };
+            })()
+          : null;
+      const recent = (q.recent.all(10) as unknown as RoundRow[])
+        .filter((r) => !OPEN_PHASES.includes(r.phase))
+        .map((r) => ({
+          outcome: r.phase,
+          modelVersion: r.model_version,
+          joined: r.u1,
+          sharedKeys: r.u2,
+          sentUpdates: r.u3,
+          helpedUnmask: r.responders,
+          resultVersion: r.result_version,
+          note: r.note,
+        }));
+      return {
+        mode: config.flMode,
+        minClients: config.secaggMinClients,
+        maxClients: config.roundSize,
+        phaseSeconds: config.secaggPhaseSeconds,
+        current: counts,
+        recent,
+      };
+    },
+
+    close() {
+      db.close();
+    },
+  };
+}

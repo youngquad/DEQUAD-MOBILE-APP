@@ -6,7 +6,7 @@ import { TRIGGER_ENDPOINT } from '../../state/upload';
 import { Body, Button, Card, colors, H2, Screen, Subtitle, Title, ToggleRow } from '../../ui/components';
 
 export default function Privacy() {
-  const { state, dispatch, loadDemoData } = useStore();
+  const { state, dispatch, loadDemoData, secaggStatus } = useStore();
   const set = (k: keyof Consent) => (v: boolean) => dispatch({ type: 'setConsent', consent: { ...state.consent, [k]: v } });
 
   return (
@@ -77,6 +77,13 @@ export default function Privacy() {
           contributes at most one update per model version. New versions are only released after review by university
           staff.
         </Body>
+        {state.aggregation === 'secure' ? (
+          <Body muted>
+            Updates are combined with secure aggregation: your phone teams up with others so the university only ever sees
+            the total for a group of phones, never your update on its own.
+            {secaggStatus ? ` Status: ${secaggStatus}.` : ''}
+          </Body>
+        ) : null}
       </Card>
 
       <Card>

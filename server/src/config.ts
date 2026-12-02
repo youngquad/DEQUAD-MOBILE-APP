@@ -1,3 +1,5 @@
+import { DEFAULT_CLIENT_POLICY } from '../../src/core/secagg/protocol';
+
 export interface Config {
   port: number;
   dbPath: string;
@@ -32,6 +34,17 @@ export interface Config {
   flMaxStepNorm: number;
   /** Stop accepting updates for a version once this many are waiting (e.g. while a candidate awaits review). */
   flMaxPending: number;
+  /**
+   * How updates are combined. 'plain': the server sees each noised update and
+   * uses a trimmed mean (robust to a minority of poisoned updates).
+   * 'secure': secure aggregation, so the server only sees the sum, but the
+   * trimmed-mean defence is not possible. See README.
+   */
+  flMode: 'plain' | 'secure';
+  /** Secure mode: a round is cancelled if fewer devices than this join. */
+  secaggMinClients: number;
+  /** Secure mode: how long each phase waits for devices. */
+  secaggPhaseSeconds: number;
 }
 
 const list = (v: string | undefined) =>
@@ -51,6 +64,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error('An ingest key must never also be a staff or admin key.');
   }
   const roundSize = Number(env.FL_ROUND_SIZE ?? 100);
+  const flMode = env.FL_MODE ?? 'plain';
+  if (flMode !== 'plain' && flMode !== 'secure') throw new Error("FL_MODE must be 'plain' or 'secure'.");
+  const secaggMinClients = Number(env.SECAGG_MIN_CLIENTS ?? 20);
+  if (flMode === 'secure') {
+    if (roundSize > 255) throw new Error('FL_ROUND_SIZE must be at most 255 when FL_MODE=secure.');
+    // Phones refuse rounds below their own floor, so a lower server setting would only produce failed rounds.
+    if (secaggMinClients < DEFAULT_CLIENT_POLICY.minClients || secaggMinClients > roundSize)
+      throw new Error(`SECAGG_MIN_CLIENTS must be between ${DEFAULT_CLIENT_POLICY.minClients} and FL_ROUND_SIZE.`);
+  }
   return {
     port: Number(env.PORT ?? 8787),
     dbPath: env.DB_PATH ?? './data/triggers.db',
@@ -71,5 +93,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     flTrim: Number(env.FL_TRIM ?? 0.1),
     flMaxStepNorm: Number(env.FL_MAX_STEP_NORM ?? 1),
     flMaxPending: Number(env.FL_MAX_PENDING ?? roundSize * 5),
+    flMode,
+    secaggMinClients,
+    secaggPhaseSeconds: Number(env.SECAGG_PHASE_SECONDS ?? 300),
   };
 }

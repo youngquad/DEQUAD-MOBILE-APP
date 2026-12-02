@@ -14,7 +14,7 @@ import type { FederatedUpdate, NudgeTrigger } from '../core/types';
 import type { OutboxItem } from './store';
 
 export const TRIGGER_ENDPOINT = process.env.EXPO_PUBLIC_TRIGGER_ENDPOINT?.replace(/\/+$/, '') || null;
-const INGEST_KEY = process.env.EXPO_PUBLIC_INGEST_KEY ?? '';
+export const INGEST_KEY = process.env.EXPO_PUBLIC_INGEST_KEY ?? '';
 
 const headers = { 'content-type': 'application/json', authorization: `Bearer ${INGEST_KEY}` };
 
@@ -58,15 +58,17 @@ export async function uploadModelUpdates(items: OutboxItem[]): Promise<UploadRes
   return { done: [], retryLater: true }; // 429, 503 (round full), network
 }
 
-export async function fetchModel(): Promise<{ model: RiskModel; dp: DpConfig } | null> {
+export type Aggregation = 'plain' | 'secure';
+
+export async function fetchModel(): Promise<{ model: RiskModel; dp: DpConfig; aggregation: Aggregation } | null> {
   if (!TRIGGER_ENDPOINT) return null;
   try {
     const res = await fetch(`${TRIGGER_ENDPOINT}/v1/model`, { headers, cache: 'no-store' });
     if (!res.ok) return null;
-    const body = (await res.json()) as { version?: unknown; weights?: unknown; dp?: unknown };
+    const body = (await res.json()) as { version?: unknown; weights?: unknown; dp?: unknown; aggregation?: unknown };
     const model = { version: body.version, weights: body.weights };
     if (!isValidModel(model)) return null;
-    return { model, dp: safeDpPolicy(body.dp) };
+    return { model, dp: safeDpPolicy(body.dp), aggregation: body.aggregation === 'secure' ? 'secure' : 'plain' };
   } catch {
     return null;
   }

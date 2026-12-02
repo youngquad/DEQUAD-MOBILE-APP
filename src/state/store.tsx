@@ -7,7 +7,7 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Crypto from 'expo-crypto';
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { recordOutcome, type BanditContext, type BanditState } from '../core/bandit';
 import { assess, NO_CONSENT, type Assessment, type Consent } from '../core/engine';
 import type { Rng } from '../core/privacy';
@@ -15,7 +15,16 @@ import { mulberry32 } from '../core/privacy';
 import { DEFAULT_MODEL, type RiskModel } from '../core/risk';
 import { simulateStudent } from '../core/simulate';
 import { addDays } from '../core/time';
-import { fetchModel, TRIGGER_ENDPOINT, uploadModelUpdates, uploadTriggers, type UploadResult } from './upload';
+import { newSession, step, type Session } from '../core/secagg/session';
+import { clearSecAgg, http as secaggHttp, loadSession, randomBytes, saveSession } from './secaggClient';
+import {
+  fetchModel,
+  TRIGGER_ENDPOINT,
+  uploadModelUpdates,
+  uploadTriggers,
+  type Aggregation,
+  type UploadResult,
+} from './upload';
 import { DEFAULT_DP, type DpConfig } from '../core/federated';
 import {
   EMPTY_PERSONA,
@@ -59,6 +68,8 @@ export interface AppState {
   dp: DpConfig;
   /** Highest model version this device has already contributed an update for (one update per version). */
   flContributedVersion: number;
+  /** How the server combines model updates: 'secure' means it only ever sees a group's total. */
+  aggregation: Aggregation;
 }
 
 const INITIAL: AppState = {
@@ -76,6 +87,7 @@ const INITIAL: AppState = {
   lastAssessedWeek: null,
   dp: DEFAULT_DP,
   flContributedVersion: 0,
+  aggregation: 'plain',
 };
 
 type Action =
@@ -91,7 +103,7 @@ type Action =
   | { type: 'queue'; items: OutboxItem[]; week: string }
   | { type: 'clearOutbox' }
   | { type: 'removeFromOutbox'; ids: string[] }
-  | { type: 'setModel'; model: RiskModel; dp: DpConfig }
+  | { type: 'setModel'; model: RiskModel; dp: DpConfig; aggregation: Aggregation }
   | { type: 'wipe' };
 
 function reducer(s: AppState, a: Action): AppState {
@@ -151,12 +163,12 @@ function reducer(s: AppState, a: Action): AppState {
       return { ...s, outbox: [...s.outbox, ...fresh], lastAssessedWeek: a.week, flContributedVersion: contributed };
     }
     case 'setModel': {
-      if (a.model.version <= s.model.version) return { ...s, dp: a.dp };
+      if (a.model.version <= s.model.version) return { ...s, dp: a.dp, aggregation: a.aggregation };
       // Updates computed against the old model would be rejected as stale; drop them.
       const outbox = s.outbox.filter(
         (o) => o.kind !== 'federated_update' || (o.payload as FederatedUpdate).modelVersion >= a.model.version,
       );
-      return { ...s, model: a.model, dp: a.dp, outbox };
+      return { ...s, model: a.model, dp: a.dp, aggregation: a.aggregation, outbox };
     }
     case 'removeFromOutbox':
       return { ...s, outbox: s.outbox.filter((o) => !a.ids.includes(o.id)) };
@@ -180,6 +192,8 @@ interface Ctx {
   dispatch: React.Dispatch<Action>;
   log: (event: SignalEvent) => void;
   loadDemoData: () => void;
+  /** Progress of the current secure aggregation round, for the privacy screen. */
+  secaggStatus: string | null;
 }
 
 const StoreContext = createContext<Ctx | null>(null);
@@ -254,7 +268,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!state.hydrated || !TRIGGER_ENDPOINT) return;
     let cancelled = false;
     fetchModel().then((r) => {
-      if (r && !cancelled) dispatch({ type: 'setModel', model: r.model, dp: r.dp });
+      if (r && !cancelled) dispatch({ type: 'setModel', model: r.model, dp: r.dp, aggregation: r.aggregation });
     });
     const timer = setInterval(refreshModel, 6 * 3_600_000);
     return () => {
@@ -270,7 +284,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!state.hydrated || uploading.current) return;
     const jobs: Promise<UploadResult>[] = [];
     if (state.consent.shareTriggers && state.outbox.some((o) => o.kind === 'trigger')) jobs.push(uploadTriggers(state.outbox));
-    if (state.consent.federatedLearning && state.outbox.some((o) => o.kind === 'federated_update'))
+    if (
+      state.consent.federatedLearning &&
+      state.aggregation === 'plain' &&
+      state.outbox.some((o) => o.kind === 'federated_update')
+    )
       jobs.push(uploadModelUpdates(state.outbox));
     if (jobs.length === 0) return;
     uploading.current = true;
@@ -283,7 +301,59 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (results.some((r) => r.retryLater)) timer = setTimeout(setRetryTick, 5 * 60_000);
     });
     return () => clearTimeout(timer);
-  }, [state.hydrated, state.consent.shareTriggers, state.consent.federatedLearning, state.outbox, retryTick]);
+  }, [state.hydrated, state.consent.shareTriggers, state.consent.federatedLearning, state.aggregation, state.outbox, retryTick]);
+
+  // Secure aggregation: while the app is open, take part in a round with the queued update.
+  // Runs are chained so two loops never drive the same session at once.
+  const [secaggStatus, setSecaggStatus] = useState<string | null>(null);
+  const secaggChain = useRef<Promise<void>>(Promise.resolve());
+  const flItem = state.outbox.find((o) => o.kind === 'federated_update');
+  const secureActive =
+    state.hydrated && !!TRIGGER_ENDPOINT && state.aggregation === 'secure' && state.consent.federatedLearning && !!flItem;
+  useEffect(() => {
+    if (!secureActive || !flItem) {
+      // Keep the last message (e.g. "combined") after a round; clear it if secure aggregation no longer applies.
+      if (!state.consent.federatedLearning || state.aggregation !== 'secure') setSecaggStatus(null);
+      return;
+    }
+    const item = flItem;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let wake: (() => void) | undefined;
+    const run = async () => {
+      let session: Session | null = await loadSession();
+      if (!session || session.outboxId !== item.id) session = newSession(item.id);
+      while (!cancelled) {
+        const r = await step(secaggHttp, session, item.payload as FederatedUpdate, randomBytes);
+        setSecaggStatus(r.status);
+        if (r.kind === 'continue') {
+          session = r.session;
+          await saveSession(session); // persist before waiting, even if this loop is being stopped
+          if (r.waitMs > 0 && !cancelled)
+            await new Promise<void>((res) => {
+              wake = res;
+              timer = setTimeout(res, r.waitMs);
+            });
+          continue;
+        }
+        await saveSession(null);
+        dispatch({ type: 'removeFromOutbox', ids: [item.id] });
+        if (r.kind === 'stale') refreshModel();
+        return;
+      }
+    };
+    secaggChain.current = secaggChain.current.then(run).catch(() => {});
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      wake?.();
+    };
+  }, [secureActive, flItem?.id]);
+
+  // Withdrawn consent (or "Delete everything"): forget any round secrets.
+  useEffect(() => {
+    if (state.hydrated && !state.consent.federatedLearning) clearSecAgg().catch(() => {});
+  }, [state.hydrated, state.consent.federatedLearning]);
 
   const log = useCallback((event: SignalEvent) => dispatch({ type: 'log', event }), []);
 
@@ -299,8 +369,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [state.persona]);
 
   const value = useMemo(
-    () => ({ state, assessment, dispatch, log, loadDemoData }),
-    [state, assessment, log, loadDemoData],
+    () => ({ state, assessment, dispatch, log, loadDemoData, secaggStatus }),
+    [state, assessment, log, loadDemoData, secaggStatus],
   );
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

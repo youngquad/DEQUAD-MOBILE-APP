@@ -9,6 +9,7 @@
  */
 import {
   aggregateRound,
+  type RoundResult,
   EXAMPLE_BUCKET_VALUES,
   indicativeEpsilon,
   l2,
@@ -66,6 +67,11 @@ export function maybeRunRound(store: ModelStore, cfg: Config): RoundOutcome {
     maxStepNorm: cfg.flMaxStepNorm,
     maxAbsWeight: 10,
   });
+  return recordRoundResult(store, active, result);
+}
+
+/** Store a round's result: a candidate for admin review, or an auto-rejected record that is never served. */
+export function recordRoundResult(store: ModelStore, active: ModelRecord, result: RoundResult, notePrefix = ''): RoundOutcome {
   const version = store.nextVersion();
   if (result.ok) {
     store.insertModel({
@@ -75,11 +81,10 @@ export function maybeRunRound(store: ModelStore, cfg: Config): RoundOutcome {
       parentVersion: active.version,
       clients: result.clients,
       stepNorm: result.stepNorm,
-      note: null,
+      note: notePrefix.trim() || null,
     });
     return { ran: true, candidate: store.get(version)! };
   }
-  // Record the failed round so admins can see it, but never serve it.
   store.insertModel({
     version,
     weights: active.weights,
@@ -87,7 +92,7 @@ export function maybeRunRound(store: ModelStore, cfg: Config): RoundOutcome {
     parentVersion: active.version,
     clients: result.clients,
     stepNorm: result.stepNorm ?? null,
-    note: `Automatically rejected: ${result.reason}`,
+    note: `${notePrefix}Automatically rejected: ${result.reason}`,
   });
   return { ran: true, rejected: store.get(version)! };
 }
@@ -99,6 +104,8 @@ export function privacySummary(cfg: Config) {
     indicativeEpsilonPerUpdate: Math.round(indicativeEpsilon(cfg.flNoiseMultiplier) * 100) / 100,
     delta: 1e-5,
     note:
-      'Each device adds Gaussian noise before sending (local DP). The ε shown uses the classic Gaussian bound, which is only proven below ε = 1, so treat it as indicative. Each device sends at most one update per model version. Stronger guarantees need secure aggregation or a privacy accountant across rounds.',
+      cfg.flMode === 'secure'
+        ? 'Each device adds Gaussian noise before sending (local DP), and secure aggregation means the server only ever sees the sum of a round, never one device\'s update. The ε shown is for a single update in isolation, using the classic Gaussian bound (only proven below ε = 1), so treat it as indicative and conservative.'
+        : 'Each device adds Gaussian noise before sending (local DP). The ε shown uses the classic Gaussian bound, which is only proven below ε = 1, so treat it as indicative. Each device sends at most one update per model version. Stronger guarantees need secure aggregation or a privacy accountant across rounds.',
   };
 }

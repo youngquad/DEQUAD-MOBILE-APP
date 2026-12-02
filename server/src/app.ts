@@ -13,6 +13,8 @@ import { validateTrigger } from './validate';
 import { mountDashboard } from './dashboard';
 import { mountFederated } from './federatedRoutes';
 import type { ModelStore } from './modelStore';
+import { openSecAgg, type SecAggCoordinator } from './secagg';
+import { mountSecAgg } from './secaggRoutes';
 
 export const MAX_BATCH = 10;
 
@@ -37,6 +39,8 @@ export interface AppDeps {
   config: Config;
   store: TriggerStore;
   models: ModelStore;
+  /** Secure aggregation coordinator. Defaults to an in-memory one (fine for tests; pass a persistent one in production). */
+  secagg?: SecAggCoordinator;
   now?: () => Date;
   /** How to identify a client for rate limiting. Never stored or logged. */
   clientKey?: (c: Context) => string;
@@ -67,7 +71,8 @@ const socketAddress = (c: Context) =>
   // @hono/node-server exposes the Node request as env.incoming
   (c.env as { incoming?: { socket?: { remoteAddress?: string } } })?.incoming?.socket?.remoteAddress ?? 'unknown';
 
-export function createApp({ config, store, models, now = () => new Date(), clientKey }: AppDeps) {
+export function createApp({ config, store, models, secagg: secaggIn, now = () => new Date(), clientKey }: AppDeps) {
+  const secagg = secaggIn ?? openSecAgg(':memory:', { config, models, now });
   const keyOf =
     clientKey ??
     ((c: Context) =>
@@ -75,10 +80,12 @@ export function createApp({ config, store, models, now = () => new Date(), clien
   const app = new Hono();
   const allow = rateLimiter(config.rateLimitPerMinute);
   const allowUpdates = rateLimiter(config.rateLimitPerMinute);
+  // Secure aggregation needs a few polls per phase, so it gets its own, larger budget.
+  const allowSecAgg = rateLimiter(config.rateLimitPerMinute * 4);
 
   app.use(secureHeaders());
   if (config.corsOrigins.length) {
-    app.use(cors({ origin: config.corsOrigins, allowMethods: ['GET', 'POST'], allowHeaders: ['authorization', 'content-type'] }));
+    app.use(cors({ origin: config.corsOrigins, allowMethods: ['GET', 'POST'], allowHeaders: ['authorization', 'content-type', 'x-round-token'] }));
   }
   // Deliberately no request logger: access logs would record IPs and timings next to reports.
 
@@ -162,9 +169,21 @@ export function createApp({ config, store, models, now = () => new Date(), clien
     });
   });
 
+  mountSecAgg(app, {
+    config,
+    secagg,
+    // Inside a round, limit per participant token rather than per IP: many students share one campus NAT address.
+    rateLimit: async (c, next) => {
+      const token = c.req.header('x-round-token');
+      if (!allowSecAgg(token ? `round-token:${token}` : keyOf(c), now().getTime()))
+        return c.json({ error: 'rate limited' }, 429);
+      await next();
+    },
+  });
   mountFederated(app, {
     config,
     models,
+    secagg,
     rateLimit: async (c, next) => {
       if (!allowUpdates(keyOf(c), now().getTime())) return c.json({ error: 'rate limited' }, 429);
       await next();

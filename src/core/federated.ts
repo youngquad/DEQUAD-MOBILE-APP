@@ -146,7 +146,16 @@ export type RoundResult =
 export function aggregateRound(model: RiskModel, deltas: number[][], opts: RoundOptions = DEFAULT_ROUND): RoundResult {
   const clients = deltas.length;
   if (clients === 0) return { ok: false, reason: 'no updates', clients };
-  const step = trimmedMean(deltas, opts.trim).map((g) => -opts.learningRate * g);
+  return applyMeanUpdate(model, trimmedMean(deltas, opts.trim), clients, opts);
+}
+
+/**
+ * Apply an already-averaged update with the same safety checks. Used directly
+ * by secure aggregation, where the server only ever sees the mean.
+ */
+export function applyMeanUpdate(model: RiskModel, mean: number[], clients: number, opts: RoundOptions = DEFAULT_ROUND): RoundResult {
+  if (clients === 0) return { ok: false, reason: 'no updates', clients };
+  const step = mean.map((g) => -opts.learningRate * g);
   const stepNorm = l2(step);
   const weights = model.weights.map((w, i) => w + step[i]);
   if (!weights.every(Number.isFinite)) return { ok: false, reason: 'non-finite weights', stepNorm, clients };
