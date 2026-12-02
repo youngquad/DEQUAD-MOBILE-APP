@@ -209,8 +209,8 @@ describe('model status', () => {
     const { app } = setup();
     const s = await (await get(app, '/v1/model/status')).json();
     expect(s.privacy.noiseMultiplier).toBe(1);
-    expect(s.privacy.indicativeEpsilonPerUpdate).toBeGreaterThan(1);
-    expect(s.privacy.note).toContain('indicative');
+    expect(s.privacy.epsilonPerUpdate).toBeCloseTo(11.69, 1);
+    expect(s.privacy.note).toContain('Rényi');
     expect((await get(app, '/v1/model/status', ADMIN)).status).toBe(200);
     expect((await get(app, '/v1/model/status', INGEST)).status).toBe(401);
   });

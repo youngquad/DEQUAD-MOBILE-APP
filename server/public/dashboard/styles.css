@@ -163,3 +163,10 @@ summary { cursor: pointer; color: var(--accent); font-size: 14px; font-weight: 6
 .progress > span { display: block; height: 100%; background: var(--series-1); border-radius: 0 4px 4px 0; }
 td.up::before { content: '▲ '; }
 td.down::before { content: '▼ '; }
+
+/* Fairness audit: status always carries an icon and a word, never colour alone. */
+.fair-ok::before { content: '✓ '; }
+.fair-bad { font-weight: 600; }
+.fair-bad::before { content: '⚠ '; }
+.fair-na { color: var(--text-secondary); }
+td .ci { color: var(--text-secondary); font-size: 12px; }

@@ -195,7 +195,7 @@ describe('secure aggregation over HTTP', () => {
   });
 
   it('does not open a new round while a candidate awaits review, then opens one for the promoted model', async () => {
-    const { app } = setup();
+    const { app } = setup({ auditRounds: 0 });
     await runRound(app, inputsFor(12, 5));
     expect((await call(app, 'GET', '/v1/secagg/round')).body.round).toBeNull();
     expect((await call(app, 'POST', '/v1/model/candidates/2/promote', undefined, undefined, ADMIN)).status).toBe(200);

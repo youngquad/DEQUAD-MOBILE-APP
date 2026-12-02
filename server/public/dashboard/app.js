@@ -550,7 +550,11 @@ async function loadModel() {
       m.candidate ? 'paused until the candidate is reviewed' : 'a candidate is built automatically when full',
       progressBar(m.pendingUpdates, m.roundSize),
     ),
-    tile('Privacy per update', `ε ≈ ${m.privacy.indicativeEpsilonPerUpdate}`, `noise ×${m.privacy.noiseMultiplier}, clip ${m.privacy.clipNorm} (indicative)`),
+    tile(
+      'Privacy per update',
+      `ε = ${m.privacy.epsilonPerUpdate}`,
+      `δ = ${m.privacy.delta}, noise ×${m.privacy.noiseMultiplier}; each phone stops at ε ${m.privacy.budget.epsilon} per ${m.privacy.budget.windowDays} days`,
+    ),
     tile(
       'How updates are combined',
       secure ? 'Secure sum' : 'Robust mean',
@@ -591,6 +595,7 @@ async function loadModel() {
         ),
       ),
     );
+    renderFairness(m.fairness, m.active.version, c.version);
     $('promote').disabled = !m.promotionEnabled;
     $('reject').disabled = !m.promotionEnabled;
     $('decision-msg').textContent = m.promotionEnabled ? '' : 'Approval is disabled on this server (no admin keys configured).';
@@ -615,11 +620,85 @@ async function loadModel() {
   $('model-privacy').textContent = m.privacy.note;
 }
 
-async function decide(version, action) {
+const GROUP_LABELS = {
+  all_students: 'All students',
+  commuter: 'Commuters',
+  partTimeOrCarer: 'Part-time or carers',
+  neurodivergent: 'Neurodivergent',
+  firstGeneration: 'First in family at university',
+};
+const FAIR_STATUS = {
+  ok: ['fair-ok', 'Within limits'],
+  over_flagged: ['fair-bad', 'Flags more students who were fine'],
+  under_served: ['fair-bad', 'Misses more students who struggled'],
+  insufficient_data: ['fair-na', 'Not enough data yet'],
+};
+
+function renderFairness(f, activeVersion, candVersion) {
+  const box = $('fairness-table');
+  const report = f?.report;
+  if (!report) {
+    box.replaceChildren(
+      el('p', { class: 'muted small-note' }, f?.auditing ? 'Waiting for the first audit round to finish.' : 'No audit was run for this candidate (audits need secure aggregation).'),
+    );
+    return;
+  }
+  const pct = (r) => (r.value == null ? '–' : `${Math.round(r.value * 100)}%`);
+  const rate = (now, cand) =>
+    el(
+      'td',
+      { class: 'num' },
+      `${pct(now)} → ${pct(cand)}`,
+      ...(cand.ci95 ? [el('div', { class: 'ci' }, `95% range ${Math.round(cand.ci95[0] * 100)}–${Math.round(cand.ci95[1] * 100)}%`)] : []),
+    );
+  box.replaceChildren(
+    el(
+      'p',
+      { class: 'small-note' },
+      el('span', { class: report.passed ? 'fair-ok' : 'fair-bad' }, report.passed ? 'Passed' : 'Needs attention'),
+      ` · ${report.rounds} of ${report.roundsPlanned} audit rounds, ${report.phones} phones. Counts carry privacy noise of about ±${Math.round(report.noiseStd)} weeks, included in the ranges.`,
+    ),
+    el(
+      'table',
+      {},
+      el('caption', {}, `Per group: how often each model flags students who were fine, and catches those who were struggling (v${activeVersion} → v${candVersion})`),
+      el(
+        'thead',
+        {},
+        el('tr', {}, el('th', {}, 'Group'), el('th', { class: 'num' }, 'Weeks'), el('th', { class: 'num' }, 'Flagged but fine'), el('th', { class: 'num' }, 'Struggling and caught'), el('th', {}, 'Result')),
+      ),
+      el(
+        'tbody',
+        {},
+        ...report.groups.map((g) => {
+          const [cls, label] = FAIR_STATUS[g.status];
+          return el(
+            'tr',
+            {},
+            el('td', {}, GROUP_LABELS[g.group] ?? g.group),
+            el('td', { class: 'num' }, String(g.weeks)),
+            rate(g.active.fpr, g.candidate.fpr),
+            rate(g.active.tpr, g.candidate.tpr),
+            el('td', { class: cls }, label),
+          );
+        }),
+      ),
+    ),
+  );
+}
+
+async function decide(version, action, acknowledge = false) {
   const verb = action === 'promote' ? 'Release' : 'Reject';
-  if (!window.confirm(`${verb} model v${version}? ${action === 'promote' ? 'Phones will start using it at their next sync.' : ''}`)) return;
+  if (!acknowledge && !window.confirm(`${verb} model v${version}? ${action === 'promote' ? 'Phones will start using it at their next sync.' : ''}`)) return;
   // Not via api(): a staff key gets 401 here, which must not sign the user out.
-  const res = await fetch(`/v1/model/candidates/${version}/${action}`, { method: 'POST', headers: { authorization: `Bearer ${state.key}` } });
+  const res = await fetch(`/v1/model/candidates/${version}/${action}${acknowledge ? '?acknowledge=fairness' : ''}`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${state.key}` },
+  });
+  if (res.status === 409 && action === 'promote' && !acknowledge) {
+    if (window.confirm('This candidate did not pass its fairness audit. Release it anyway?')) return decide(version, action, true);
+    return;
+  }
   if (res.ok) {
     $('decision-msg').textContent = '';
     await loadModel();

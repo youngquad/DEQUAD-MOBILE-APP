@@ -1,3 +1,4 @@
+import { MAX_AUDIT_RATIO } from '../../src/core/audit';
 import { DEFAULT_CLIENT_POLICY } from '../../src/core/secagg/protocol';
 
 export interface Config {
@@ -56,6 +57,13 @@ export interface Config {
    * network addresses. Null = no gateway.
    */
   ohttpKey: { keyId: number; secretKey: string } | null;
+  /**
+   * Secure mode: how many fairness-audit rounds to run for each candidate model before it is promoted
+   * (each phone takes part at most once per candidate). 0 = no audits.
+   */
+  auditRounds: number;
+  /** Δ/σ for audit rounds: the noise each audit adds, as charged to phones' privacy ledgers. Phones refuse above 1. */
+  auditNoiseRatio: number;
   /** Per-source budget for POST /ohttp. All phones arrive from the relay's few addresses, so it must be large. */
   ohttpRateLimitPerMinute: number;
 }
@@ -95,6 +103,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (ohttpSecret && !/^[0-9a-f]{64}$/.test(ohttpSecret)) throw new Error('OHTTP_KEY must be a 32-byte hex X25519 secret key.');
   const ohttpKeyId = Number(env.OHTTP_KEY_ID ?? 1);
   if (!Number.isInteger(ohttpKeyId) || ohttpKeyId < 0 || ohttpKeyId > 255) throw new Error('OHTTP_KEY_ID must be 0–255.');
+  const auditRounds = Number(env.AUDIT_ROUNDS ?? 3);
+  if (!Number.isInteger(auditRounds) || auditRounds < 0) throw new Error('AUDIT_ROUNDS must be a whole number.');
+  const auditNoiseRatio = Number(env.AUDIT_NOISE_RATIO ?? MAX_AUDIT_RATIO);
+  if (!(auditNoiseRatio > 0 && auditNoiseRatio <= MAX_AUDIT_RATIO))
+    throw new Error(`AUDIT_NOISE_RATIO must be above 0 and at most ${MAX_AUDIT_RATIO} (phones refuse less noise).`);
   if (env.RELAY_GATEWAY_URL) throw new Error('RELAY_GATEWAY_URL belongs to the relay: run the OHTTP relay separately.');
   return {
     port: Number(env.PORT ?? 8787),
@@ -121,6 +134,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     secaggPhaseSeconds: Number(env.SECAGG_PHASE_SECONDS ?? 300),
     secaggAuthorityKey,
     ohttpKey: ohttpSecret ? { keyId: ohttpKeyId, secretKey: ohttpSecret } : null,
+    auditRounds: flMode === 'secure' ? auditRounds : 0,
+    auditNoiseRatio,
     ohttpRateLimitPerMinute: Number(env.OHTTP_RATE_LIMIT_PER_MINUTE ?? 20_000),
   };
 }

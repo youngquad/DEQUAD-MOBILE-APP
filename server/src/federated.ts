@@ -11,11 +11,11 @@ import {
   aggregateRound,
   type RoundResult,
   EXAMPLE_BUCKET_VALUES,
-  indicativeEpsilon,
   l2,
   maxPlausibleNorm,
 } from '../../src/core/federated';
 import { MODEL_DIM } from '../../src/core/risk';
+import { DEFAULT_BUDGET, DELTA, eventCost, updateRatio, WINDOW_DAYS } from '../../src/core/ledger';
 import type { Config } from './config';
 import type { ModelRecord, ModelStore } from './modelStore';
 
@@ -98,14 +98,22 @@ export function recordRoundResult(store: ModelStore, active: ModelRecord, result
 }
 
 export function privacySummary(cfg: Config) {
+  const at = new Date(0).toISOString();
+  const round2 = (x: number) => Math.round(x * 100) / 100;
   return {
     clipNorm: cfg.flClipNorm,
     noiseMultiplier: cfg.flNoiseMultiplier,
-    indicativeEpsilonPerUpdate: Math.round(indicativeEpsilon(cfg.flNoiseMultiplier) * 100) / 100,
-    delta: 1e-5,
+    // Same RDP accountant the phones run (src/core/ledger.ts), so staff and students see one number.
+    epsilonPerUpdate: round2(eventCost({ kind: 'model_update', at, sensitivityOverSigma: updateRatio(cfg.flNoiseMultiplier) })),
+    epsilonPerAudit:
+      cfg.auditRounds > 0 ? round2(eventCost({ kind: 'fairness_audit', at, sensitivityOverSigma: cfg.auditNoiseRatio })) : null,
+    delta: DELTA,
+    budget: { epsilon: DEFAULT_BUDGET, windowDays: WINDOW_DAYS },
     note:
-      cfg.flMode === 'secure'
-        ? 'Each device adds Gaussian noise before sending (local DP), and secure aggregation means the server only ever sees the sum of a round, never one device\'s update. The ε shown is for a single update in isolation, using the classic Gaussian bound (only proven below ε = 1), so treat it as indicative and conservative.'
-        : 'Each device adds Gaussian noise before sending (local DP). The ε shown uses the classic Gaussian bound, which is only proven below ε = 1, so treat it as indicative. Each device sends at most one update per model version. Stronger guarantees need secure aggregation or a privacy accountant across rounds.',
+      (cfg.flMode === 'secure'
+        ? 'Each device adds Gaussian noise before sending (local DP), and secure aggregation means the server only ever sees the sum of a round. '
+        : 'Each device adds Gaussian noise before sending (local DP). ') +
+      `ε is for one update on its own, from a Rényi DP accountant at δ = ${DELTA} (no credit taken for secure aggregation or the crowd). ` +
+      `Each phone keeps its own ledger of everything it sends and stops sharing once ε over ${WINDOW_DAYS} days would pass its budget (default ${DEFAULT_BUDGET}).`,
   };
 }

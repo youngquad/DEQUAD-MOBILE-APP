@@ -116,10 +116,12 @@
               Built with secure aggregation, so the server could not screen out individual extreme updates. A single
               misbehaving phone can move it by up to the step limit. Look at the size of the change before approving.
             </p>
-            <p class="muted small-note">
-              The server never sees student data, so it can’t test the candidate itself. Before approving, check it against
-              the fairness audit on consented trial data.
+            <h3>Fairness audit</h3>
+            <p class="muted small-note" id="fairness-meta">
+              The server never sees student data, so phones test the candidate themselves: each scores it on its own
+              labelled weeks, and only the noised, securely summed counts per student group reach this page.
             </p>
+            <div class="table-wrap" id="fairness-table"></div>
             <div class="actions">
               <button id="promote">Approve and release</button>
               <button id="reject" class="ghost">Reject</button>

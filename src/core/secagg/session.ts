@@ -11,6 +11,7 @@
  * exercised against the real server in tests.
  */
 import type { FederatedUpdate } from '../types';
+import { AUDIT_DIM, noisedAuditInput, type AuditContribution } from '../audit';
 import type { RandomBytes } from './crypto';
 import type { RoundCredential } from './tokens';
 import {
@@ -53,7 +54,13 @@ export interface Session {
   client?: ClientState;
   /** A message computed and saved but not yet acknowledged by the server. */
   outgoing?: { path: string; body: unknown };
+  /** Audit rounds: the noise σ the round asked for (never below the contribution's own). */
+  sigma?: number;
 }
+
+/** What a phone brings to a round: a noised model update, or the counts for a fairness audit. */
+export type Contribution = FederatedUpdate | AuditContribution;
+const isAudit = (c: Contribution): c is AuditContribution => (c as AuditContribution).purpose === 'audit';
 
 export type StepResult =
   | { kind: 'continue'; session: Session; waitMs: number; status: string }
@@ -76,7 +83,7 @@ const goOn = (session: Session, waitMs: number, status: string): StepResult => (
 export async function step(
   http: Http,
   session: Session,
-  update: FederatedUpdate,
+  update: Contribution,
   randomBytes: RandomBytes,
   policy: ClientPolicy = DEFAULT_CLIENT_POLICY,
   /** Required when `policy.authorityPk` is set (signed rounds). */
@@ -108,12 +115,40 @@ export async function step(
     const r = await http.get('/v1/secagg/round');
     if (!r || r.status !== 200) return goOn(session, WAIT.retry, 'Server unreachable; will retry');
     const round = r.body?.round as
-      | { id: string; phase: string; modelVersion: number; dim: number; signed?: boolean; epoch?: string; slot?: number; secondsLeft: number }
+      | {
+          id: string;
+          phase: string;
+          modelVersion: number;
+          dim: number;
+          signed?: boolean;
+          epoch?: string;
+          slot?: number;
+          purpose?: 'update' | 'audit';
+          targetVersion?: number;
+          sigma?: number;
+          secondsLeft: number;
+        }
       | null;
     if (!round) return goOn(session, WAIT.idle, 'No round open right now');
-    if (round.modelVersion > update.modelVersion) return { kind: 'stale', status: 'A newer model is available' };
-    if (round.modelVersion < update.modelVersion) return goOn(session, WAIT.idle, 'Waiting for the server to catch up');
-    if (round.dim !== update.delta.length) return { kind: 'drop', status: 'Model shape mismatch' };
+    const purpose = round.purpose ?? 'update';
+    if (isAudit(update)) {
+      // A fairness audit: score the candidate the round is auditing, against the model in use.
+      if (round.modelVersion > update.activeVersion) return { kind: 'stale', status: 'A newer model is in use' };
+      if (purpose !== 'audit' || round.modelVersion < update.activeVersion)
+        return goOn(session, WAIT.idle, 'Waiting for a fairness audit round');
+      if (typeof round.targetVersion !== 'number' || round.targetVersion > update.modelVersion)
+        return { kind: 'stale', status: 'A different model is being audited' };
+      if (round.targetVersion < update.modelVersion) return goOn(session, WAIT.idle, 'Waiting for the server to catch up');
+      if (round.dim !== AUDIT_DIM || update.delta.length !== AUDIT_DIM) return { kind: 'drop', status: 'Audit shape mismatch' };
+      // The privacy ledger charged for at least this much noise; never add less.
+      if (typeof round.sigma !== 'number' || !(round.sigma >= update.sigma))
+        return goOn(session, WAIT.idle, 'The audit round asks for less noise than this device allows');
+    } else {
+      if (purpose !== 'update') return goOn(session, WAIT.idle, 'Waiting for a training round');
+      if (round.modelVersion > update.modelVersion) return { kind: 'stale', status: 'A newer model is available' };
+      if (round.modelVersion < update.modelVersion) return goOn(session, WAIT.idle, 'Waiting for the server to catch up');
+      if (round.dim !== update.delta.length) return { kind: 'drop', status: 'Model shape mismatch' };
+    }
     // A phone built for the malicious-server model never accepts a downgrade to unsigned rounds.
     if (policy.authorityPk && !round.signed) return goOn(session, WAIT.idle, 'Waiting for a signed round');
     if (round.signed && !policy.authorityPk) return goOn(session, WAIT.idle, 'This app version can’t join signed rounds');
@@ -130,7 +165,11 @@ export async function step(
     const j = await http.post(`/v1/secagg/rounds/${round.id}/advertise`, a.message);
     if (!j || j.status !== 201) return goOn(session, WAIT.retry, 'Could not join; will retry');
     a.state.index = j.body.index;
-    return goOn({ ...session, roundId: round.id, token: j.body.token, client: a.state }, WAIT.now, 'Joined a round');
+    return goOn(
+      { ...session, roundId: round.id, token: j.body.token, client: a.state, ...(isAudit(update) ? { sigma: round.sigma } : {}) },
+      WAIT.now,
+      'Joined a round',
+    );
   }
 
   // 3. Advance through the protocol.
@@ -158,7 +197,11 @@ export async function step(
       case 'shared': {
         const r = await fetchPhase('inbox', 'Waiting for other devices to share keys');
         if (r.wait) return r.wait;
-        const m = maskedInput(client, r.body, update.delta);
+        // Audit counts get this phone's share of the distributed noise now that the round's size is known.
+        const input = isAudit(update)
+          ? noisedAuditInput(update.delta, session.sigma ?? update.sigma, client.roster!.length, client.threshold!, randomBytes)
+          : update.delta;
+        const m = maskedInput(client, r.body, input);
         return send(m.state, 'masked', m.message, 'Sending masked update');
       }
       case 'masked': {

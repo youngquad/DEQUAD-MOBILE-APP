@@ -67,15 +67,22 @@ export async function uploadModelUpdates(items: OutboxItem[]): Promise<UploadRes
 
 export type Aggregation = 'plain' | 'secure';
 
-export async function fetchModel(): Promise<{ model: RiskModel; dp: DpConfig; aggregation: Aggregation } | null> {
+export async function fetchModel(): Promise<{
+  model: RiskModel;
+  dp: DpConfig;
+  aggregation: Aggregation;
+  /** A candidate the server wants phones to audit for fairness, if any. */
+  audit: RiskModel | null;
+} | null> {
   if (!TRIGGER_ENDPOINT) return null;
   try {
     const res = await serverRequest('GET', '/v1/model', headers);
     if (!res || res.status !== 200 || !res.body) return null;
-    const body = res.body as { version?: unknown; weights?: unknown; dp?: unknown; aggregation?: unknown };
+    const body = res.body as { version?: unknown; weights?: unknown; dp?: unknown; aggregation?: unknown; audit?: unknown };
     const model = { version: body.version, weights: body.weights };
     if (!isValidModel(model)) return null;
-    return { model, dp: safeDpPolicy(body.dp), aggregation: body.aggregation === 'secure' ? 'secure' : 'plain' };
+    const audit = isValidModel(body.audit) && body.audit.version > model.version ? body.audit : null;
+    return { model, dp: safeDpPolicy(body.dp), aggregation: body.aggregation === 'secure' ? 'secure' : 'plain', audit };
   } catch {
     return null;
   }

@@ -25,10 +25,13 @@ export function mountFederated(
   // ---- Apps: fetch the active model -----------------------------------------
   app.get('/v1/model', anyKey, (c) => {
     c.header('cache-control', 'no-store');
+    const cand = models.candidate();
     return c.json({
       ...publicModel(models.active()),
       dp: { clipNorm: config.flClipNorm, noiseMultiplier: config.flNoiseMultiplier },
       aggregation: config.flMode,
+      // While a candidate is being audited, phones score it privately on their own data.
+      ...(cand && opts.secagg.auditWanted(cand.version) ? { audit: publicModel(cand) } : {}),
     });
   });
 
@@ -80,6 +83,9 @@ export function mountFederated(
       history: models.history(20),
       privacy: privacySummary(config),
       aggregation: opts.secagg.status(),
+      fairness: candidate
+        ? { report: opts.secagg.fairnessReport(candidate.version), auditing: opts.secagg.auditWanted(candidate.version) }
+        : null,
     });
   });
 
@@ -90,6 +96,10 @@ export function mountFederated(
       const cand = models.candidate();
       if (!cand || cand.version !== version) return c.json({ error: 'no such candidate' }, 404);
       if (action === 'promote') {
+        // A candidate that failed its fairness audit needs an explicit acknowledgement to go live.
+        const report = opts.secagg.fairnessReport(version);
+        if (report && !report.passed && c.req.query('acknowledge') !== 'fairness')
+          return c.json({ error: 'this candidate failed its fairness audit; add ?acknowledge=fairness to promote it anyway', fairness: report }, 409);
         models.promote(version);
       } else {
         models.setStatus(version, 'rejected', 'Rejected by admin');

@@ -9,7 +9,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Crypto from 'expo-crypto';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { recordOutcome, type BanditContext, type BanditState } from '../core/bandit';
-import { assess, NO_CONSENT, type Assessment, type Consent } from '../core/engine';
+import { assess, examplesFor, NO_CONSENT, type Assessment, type Consent } from '../core/engine';
 import type { Rng } from '../core/privacy';
 import { mulberry32 } from '../core/privacy';
 import { DEFAULT_MODEL, type RiskModel } from '../core/risk';
@@ -42,6 +42,23 @@ import {
   type UploadResult,
 } from './upload';
 import { DEFAULT_DP, type DpConfig } from '../core/federated';
+import { auditContribution, type AuditContribution } from '../core/audit';
+import { DEFAULT_BUDGET, emptyLedger, fits, record, updateRatio, type Ledger, type LedgerEvent } from '../core/ledger';
+
+/**
+ * Cap on total privacy loss (ε, δ = 1e-6) over the ledger's rolling window. Set per deployment by the DPIA,
+ * at build time; the server can't change it.
+ */
+/** A build may set a lower budget than the default, never a higher one. */
+export const PRIVACY_BUDGET = Math.min(DEFAULT_BUDGET, Number(process.env.EXPO_PUBLIC_PRIVACY_BUDGET) > 0 ? Number(process.env.EXPO_PUBLIC_PRIVACY_BUDGET) : DEFAULT_BUDGET);
+
+/** The privacy cost of sending an outbox item. */
+export function ledgerEventFor(item: OutboxItem): LedgerEvent {
+  if (item.kind === 'trigger') return { kind: 'trigger', at: item.createdAt, epsilon: (item.payload as NudgeTrigger).epsilon };
+  if (item.kind === 'fairness_eval')
+    return { kind: 'fairness_audit', at: item.createdAt, sensitivityOverSigma: (item.payload as AuditContribution).sensitivityOverSigma };
+  return { kind: 'model_update', at: item.createdAt, sensitivityOverSigma: updateRatio((item.payload as FederatedUpdate).noiseMultiplier) };
+}
 import {
   EMPTY_PERSONA,
   type FederatedUpdate,
@@ -63,8 +80,8 @@ export interface PendingOutcome {
 export interface OutboxItem {
   id: string;
   createdAt: string;
-  kind: 'trigger' | 'federated_update';
-  payload: NudgeTrigger | FederatedUpdate;
+  kind: 'trigger' | 'federated_update' | 'fairness_eval';
+  payload: NudgeTrigger | FederatedUpdate | AuditContribution;
 }
 
 export interface AppState {
@@ -84,8 +101,14 @@ export interface AppState {
   dp: DpConfig;
   /** Highest model version this device has already contributed an update for (one update per version). */
   flContributedVersion: number;
+  /** Highest candidate version this device has queued a fairness-audit contribution for. */
+  auditedVersion: number;
   /** How the server combines model updates: 'secure' means it only ever sees a group's total. */
   aggregation: Aggregation;
+  /** Every privatised payload this phone has released, for privacy accounting. */
+  ledger: Ledger;
+  /** What the budget most recently held back, if anything. */
+  budgetHeldBack: { at: string; kinds: OutboxItem['kind'][] } | null;
 }
 
 const INITIAL: AppState = {
@@ -103,7 +126,10 @@ const INITIAL: AppState = {
   lastAssessedWeek: null,
   dp: DEFAULT_DP,
   flContributedVersion: 0,
+  auditedVersion: 0,
   aggregation: 'plain',
+  ledger: emptyLedger(),
+  budgetHeldBack: null,
 };
 
 type Action =
@@ -116,7 +142,7 @@ type Action =
   | { type: 'offer'; pending: PendingOutcome }
   | { type: 'respondToOffer'; accepted: boolean }
   | { type: 'reportOutcome'; helped: boolean }
-  | { type: 'queue'; items: OutboxItem[]; week: string }
+  | { type: 'queue'; items: OutboxItem[]; week?: string }
   | { type: 'clearOutbox' }
   | { type: 'removeFromOutbox'; ids: string[] }
   | { type: 'setModel'; model: RiskModel; dp: DpConfig; aggregation: Aggregation }
@@ -133,7 +159,7 @@ function reducer(s: AppState, a: Action): AppState {
       const outbox = s.outbox.filter(
         (o) =>
           (o.kind === 'trigger' && a.consent.shareTriggers) ||
-          (o.kind === 'federated_update' && a.consent.federatedLearning),
+          ((o.kind === 'federated_update' || o.kind === 'fairness_eval') && a.consent.federatedLearning),
       );
       return { ...s, consent: a.consent, outbox };
     }
@@ -170,19 +196,50 @@ function reducer(s: AppState, a: Action): AppState {
     case 'queue': {
       // At most one model update per model version from each device, so no
       // single student can weigh more than once in a federated round.
-      const fresh = a.items.filter(
-        (o) => o.kind !== 'federated_update' || (o.payload as FederatedUpdate).modelVersion > s.flContributedVersion,
+      // Likewise at most one fairness-audit contribution per candidate.
+      const fresh = a.items.filter((o) =>
+        o.kind === 'federated_update'
+          ? (o.payload as FederatedUpdate).modelVersion > s.flContributedVersion
+          : o.kind === 'fairness_eval'
+            ? (o.payload as AuditContribution).modelVersion > (s.auditedVersion ?? 0)
+            : true,
       );
-      const contributed = fresh
+      // The privacy budget decides, in order (triggers first), what may actually be released.
+      let ledger = s.ledger ?? emptyLedger();
+      const allowed: OutboxItem[] = [];
+      const heldBack: OutboxItem['kind'][] = [];
+      for (const o of fresh) {
+        const ev = ledgerEventFor(o);
+        const now = new Date(o.createdAt);
+        if (fits(ledger, [ev], now, PRIVACY_BUDGET)) {
+          ledger = record(ledger, [ev], now);
+          allowed.push(o);
+        } else heldBack.push(o.kind);
+      }
+      const contributed = allowed
         .filter((o) => o.kind === 'federated_update')
         .reduce((v, o) => Math.max(v, (o.payload as FederatedUpdate).modelVersion), s.flContributedVersion);
-      return { ...s, outbox: [...s.outbox, ...fresh], lastAssessedWeek: a.week, flContributedVersion: contributed };
+      return {
+        ...s,
+        outbox: [...s.outbox, ...allowed],
+        lastAssessedWeek: a.week ?? s.lastAssessedWeek,
+        flContributedVersion: contributed,
+        auditedVersion: allowed
+          .filter((o) => o.kind === 'fairness_eval')
+          .reduce((v, o) => Math.max(v, (o.payload as AuditContribution).modelVersion), s.auditedVersion ?? 0),
+        ledger,
+        budgetHeldBack: heldBack.length ? { at: new Date().toISOString(), kinds: heldBack } : s.budgetHeldBack,
+      };
     }
     case 'setModel': {
       if (a.model.version <= s.model.version) return { ...s, dp: a.dp, aggregation: a.aggregation };
       // Updates computed against the old model would be rejected as stale; drop them.
-      const outbox = s.outbox.filter(
-        (o) => o.kind !== 'federated_update' || (o.payload as FederatedUpdate).modelVersion >= a.model.version,
+      const outbox = s.outbox.filter((o) =>
+        o.kind === 'federated_update'
+          ? (o.payload as FederatedUpdate).modelVersion >= a.model.version
+          : o.kind === 'fairness_eval'
+            ? (o.payload as AuditContribution).activeVersion >= a.model.version
+            : true,
       );
       return { ...s, model: a.model, dp: a.dp, aggregation: a.aggregation, outbox };
     }
@@ -285,13 +342,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [assessment, state]);
 
+  // A candidate the server is auditing: score it (and the current model) on this device's own labelled
+  // weeks and queue the counts for an audit round. Once per candidate, and only if the budget allows.
+  const [auditModel, setAuditModel] = useState<RiskModel | null>(null);
+  useEffect(() => {
+    if (!state.hydrated || !auditModel || !state.consent.federatedLearning || state.aggregation !== 'secure') return;
+    if (auditModel.version <= (state.auditedVersion ?? 0) || state.model.version >= auditModel.version) return;
+    const now = new Date();
+    const c = auditContribution(state.model, auditModel, examplesFor(state, now), state.persona);
+    if (!c) return;
+    dispatch({ type: 'queue', items: [{ id: Crypto.randomUUID(), createdAt: now.toISOString(), kind: 'fairness_eval', payload: c }] });
+  }, [state.hydrated, auditModel, state.consent.federatedLearning, state.aggregation, state.auditedVersion, state.model.version]);
+
   // Keep the shared model current: on start, every 6 hours, and whenever the server says ours is stale.
   const [modelTick, refreshModel] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
     if (!state.hydrated || !TRIGGER_ENDPOINT) return;
     let cancelled = false;
     fetchModel().then((r) => {
-      if (r && !cancelled) dispatch({ type: 'setModel', model: r.model, dp: r.dp, aggregation: r.aggregation });
+      if (!r || cancelled) return;
+      dispatch({ type: 'setModel', model: r.model, dp: r.dp, aggregation: r.aggregation });
+      setAuditModel(r.audit);
     });
     const timer = setInterval(refreshModel, 6 * 3_600_000);
     return () => {
@@ -366,7 +437,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
   const policy = useMemo(() => ({ ...DEFAULT_CLIENT_POLICY, authorityPk: AUTHORITY_PK ?? undefined }), []);
   const secaggChain = useRef<Promise<void>>(Promise.resolve());
-  const flItem = state.outbox.find((o) => o.kind === 'federated_update');
+  // An audit contribution goes first: while a candidate is being audited, the server runs no training rounds.
+  const flItem = state.outbox.find((o) => o.kind === 'fairness_eval') ?? state.outbox.find((o) => o.kind === 'federated_update');
   const secureActive =
     state.hydrated && !!TRIGGER_ENDPOINT && state.aggregation === 'secure' && state.consent.federatedLearning && !!flItem;
   useEffect(() => {
@@ -383,7 +455,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let session: Session | null = await loadSession();
       if (!session || session.outboxId !== item.id) session = newSession(item.id);
       while (!cancelled) {
-        const r = await step(secaggHttp, session, item.payload as FederatedUpdate, randomBytes, policy, identity ? credentialWallet : undefined);
+        const r = await step(
+          secaggHttp,
+          session,
+          item.payload as FederatedUpdate | AuditContribution,
+          randomBytes,
+          policy,
+          identity ? credentialWallet : undefined,
+        );
         setSecaggStatus(r.status);
         // Joining spent a credential: refresh the count shown (and top up if it's running low).
         if (identity && r.kind === 'continue' && r.status === 'Joined a round') refreshWallet(identity);

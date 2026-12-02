@@ -101,6 +101,13 @@ export function labelledExamples(
   return out;
 }
 
+/** The labelled weeks on this device, as used for training and for fairness audits. */
+export function examplesFor(input: Pick<EngineInput, 'events' | 'persona'>, now: Date): LabelledExample[] {
+  const series = weeklySeries(input.events, now).slice(0, -1);
+  const { drifts } = driftSeries(series, input.persona);
+  return labelledExamples(series, drifts, input.events);
+}
+
 export function assess(input: EngineInput, now: Date, rng: Rng): Assessment {
   const all = weeklySeries(input.events, now);
   // Exclude the current, partial week: a half-finished week looks like a drop-off.

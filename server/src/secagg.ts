@@ -17,6 +17,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { AUDIT_DIM, AUDIT_SCALE, AUDIT_SENSITIVITY, auditReport, honestContributors, type AuditReport } from '../../src/core/audit';
 import { applyMeanUpdate } from '../../src/core/federated';
 import { MODEL_DIM } from '../../src/core/risk';
 import { CLAMP, decode } from '../../src/core/secagg/encoding';
@@ -55,6 +56,12 @@ const err = (status: Reply['status'], error: string, extra: Record<string, unkno
 interface RoundRow {
   id: string;
   model_version: number;
+  /** 'update' trains the model; 'audit' measures a candidate's fairness. */
+  purpose: 'update' | 'audit';
+  dim: number | null;
+  /** Audit rounds: the candidate being audited, and the target noise σ of the released sum. */
+  target_version: number | null;
+  sigma: number | null;
   phase: Phase;
   signed: number;
   /** Signed rounds: the (day, slot) whose anonymous credentials this round accepts, and that slot's key. */
@@ -97,6 +104,10 @@ export interface SecAggCoordinator {
   consistencyProof(roundId: string, token: string): Reply;
   submitUnmask(roundId: string, token: string, body: unknown): Reply;
   status(): { recent: Record<string, unknown>[]; [key: string]: unknown };
+  /** Is the candidate still waiting for fairness-audit rounds? Phones then fetch it to score it. */
+  auditWanted(candidateVersion: number): boolean;
+  /** The fairness report for a candidate so far, or null if no audit round has finished. */
+  fairnessReport(candidateVersion: number): (AuditReport & { candidateVersion: number; activeVersion: number; rounds: number; roundsPlanned: number }) | null;
   close(): void;
 }
 
@@ -148,6 +159,14 @@ export function openSecAgg(
       consistency_sig TEXT,
       PRIMARY KEY (round_id, idx)
     );
+    CREATE TABLE IF NOT EXISTS fairness_reports (
+      candidate_version INTEGER PRIMARY KEY,
+      active_version    INTEGER NOT NULL,
+      sum               TEXT NOT NULL,
+      phones            INTEGER NOT NULL,
+      noise_var         REAL NOT NULL,
+      rounds            INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS secagg_shares (
       round_id TEXT NOT NULL,
       from_idx INTEGER NOT NULL,
@@ -166,6 +185,10 @@ export function openSecAgg(
     ['secagg_rounds', 'epoch', 'TEXT'],
     ['secagg_rounds', 'slot', 'INTEGER'],
     ['secagg_rounds', 'epoch_key', 'TEXT'],
+    ['secagg_rounds', 'purpose', "TEXT NOT NULL DEFAULT 'update'"],
+    ['secagg_rounds', 'dim', 'INTEGER'],
+    ['secagg_rounds', 'target_version', 'INTEGER'],
+    ['secagg_rounds', 'sigma', 'REAL'],
   ]) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
     if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
@@ -179,7 +202,15 @@ export function openSecAgg(
     ),
     recent: db.prepare('SELECT * FROM secagg_rounds ORDER BY rowid DESC LIMIT ?'),
     insertRound: db.prepare(
-      `INSERT INTO secagg_rounds (id, model_version, phase, deadline, signed, epoch, slot) VALUES (?, ?, 'advertise', ?, ?, ?, ?)`,
+      `INSERT INTO secagg_rounds (id, model_version, phase, deadline, signed, epoch, slot, purpose, dim, target_version, sigma)
+       VALUES (?, ?, 'advertise', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ),
+    auditsDone: db.prepare(`SELECT COUNT(*) AS n FROM secagg_rounds WHERE purpose = 'audit' AND target_version = ? AND phase = 'done'`),
+    report: db.prepare('SELECT * FROM fairness_reports WHERE candidate_version = ?'),
+    upsertReport: db.prepare(
+      `INSERT INTO fairness_reports (candidate_version, active_version, sum, phones, noise_var, rounds) VALUES (?, ?, ?, ?, ?, 1)
+       ON CONFLICT(candidate_version) DO UPDATE SET sum = excluded.sum, phones = phones + excluded.phones,
+         noise_var = noise_var + excluded.noise_var, rounds = rounds + 1`,
     ),
     slotsUsed: db.prepare('SELECT COUNT(*) AS n FROM secagg_rounds WHERE signed = 1 AND epoch = ?'),
     setEpochKey: db.prepare('UPDATE secagg_rounds SET epoch_key = ? WHERE id = ? AND epoch_key IS NULL'),
@@ -241,6 +272,20 @@ export function openSecAgg(
     });
   }
 
+  const dimOf = (r: RoundRow) => r.dim ?? MODEL_DIM;
+
+  /** An audit round's sum is added to the candidate's fairness report; nothing about the model changes. */
+  function completeAudit(r: RoundRow, sum: number[], survivors: number, rosterSize: number) {
+    const cand = models.candidate();
+    if (!cand || cand.version !== r.target_version) return close(r, 'failed', 'The audited candidate was decided during the round');
+    const prev = q.report.get(cand.version) as { sum: string } | undefined;
+    const total = prev ? (JSON.parse(prev.sum) as number[]).map((x, i) => x + sum[i]) : sum;
+    // Every survivor added noise of variance σ²/H; H = the honest phones guaranteed to be in the sum.
+    const noiseVar = (survivors * r.sigma! ** 2) / honestContributors(rosterSize, r.threshold!);
+    q.upsertReport.run(cand.version, r.model_version, JSON.stringify(total), survivors, noiseVar);
+    close(r, 'done', `Fairness audit of v${cand.version}: ${survivors} devices`, cand.version);
+  }
+
   function complete(r: RoundRow) {
     const s = sets(r.id);
     const roster: RosterEntry[] = s.all.map((c) => ({ index: c.idx, cPk: c.c_pk, sPk: c.s_pk }));
@@ -248,7 +293,7 @@ export function openSecAgg(
     try {
       const sum = unmaskSum({
         roundId: r.id,
-        dim: MODEL_DIM,
+        dim: dimOf(r),
         threshold: r.threshold!,
         roster,
         u2: s.u2.map((c) => c.idx),
@@ -256,6 +301,7 @@ export function openSecAgg(
         masked: new Map(s.u3.map((c) => [c.idx, JSON.parse(c.masked!) as number[]])),
         responses: new Map(s.responders.map((c) => [c.idx, JSON.parse(c.unmask!) as UnmaskMessage])),
       });
+      if (r.purpose === 'audit') return completeAudit(r, decode(sum).map((x) => x / AUDIT_SCALE), s.u3.length, s.all.length);
       mean = decode(sum).map((x) => x / s.u3.length);
     } catch (e) {
       return close(r, 'failed', `Unmasking failed: ${(e as Error).message}`);
@@ -287,6 +333,14 @@ export function openSecAgg(
       if (!r || !OPEN_PHASES.includes(r.phase)) return r;
       if (r.model_version !== models.active().version) {
         close(r, 'failed', 'The shared model changed during the round');
+        continue;
+      }
+      if (r.purpose === 'audit' && models.candidate()?.version !== r.target_version) {
+        close(r, 'failed', 'The audited candidate was decided during the round');
+        continue;
+      }
+      if (r.purpose === 'update' && models.candidate()) {
+        close(r, 'failed', 'A candidate is awaiting review');
         continue;
       }
       const s = sets(r.id);
@@ -343,6 +397,9 @@ export function openSecAgg(
     if (!me) return { error: err(404, 'unknown participant') };
     return { r, me };
   }
+  function auditWanted(candidateVersion: number) {
+    return config.flMode === 'secure' && config.auditRounds > 0 && (q.auditsDone.get(candidateVersion) as { n: number }).n < config.auditRounds;
+  }
   const tooEarly = (r: RoundRow) => err(425, 'not yet', { phase: r.phase });
   const before = (r: RoundRow, phase: Phase) => ORDER.indexOf(r.phase) < ORDER.indexOf(phase);
 
@@ -355,7 +412,9 @@ export function openSecAgg(
         open = r && OPEN_PHASES.includes(r.phase) ? r : undefined;
       }
       if (!open) {
-        if (models.candidate()) return ok({ round: null, reason: 'a candidate model is awaiting review' });
+        const cand = models.candidate();
+        const audit = cand ? auditWanted(cand.version) : false;
+        if (cand && !audit) return ok({ round: null, reason: 'a candidate model is awaiting review' });
         let epoch: string | null = null;
         let slot: number | null = null;
         if (signedMode) {
@@ -364,7 +423,18 @@ export function openSecAgg(
           if (slot >= TOKEN_SLOTS) return ok({ round: null, reason: 'all of today’s rounds have run' });
         }
         const id = randomUUID();
-        q.insertRound.run(id, models.active().version, nowMs() + phaseMs, signedMode ? 1 : 0, epoch, slot);
+        q.insertRound.run(
+          id,
+          models.active().version,
+          nowMs() + phaseMs,
+          signedMode ? 1 : 0,
+          epoch,
+          slot,
+          audit ? 'audit' : 'update',
+          audit ? AUDIT_DIM : MODEL_DIM,
+          audit ? cand!.version : null,
+          audit ? AUDIT_SENSITIVITY / config.auditNoiseRatio : null,
+        );
         open = getRound(id)!;
       }
       return ok({
@@ -372,7 +442,9 @@ export function openSecAgg(
           id: open.id,
           phase: open.phase,
           modelVersion: open.model_version,
-          dim: MODEL_DIM,
+          dim: dimOf(open),
+          purpose: open.purpose,
+          ...(open.purpose === 'audit' ? { targetVersion: open.target_version, sigma: open.sigma } : {}),
           signed: !!open.signed,
           ...(open.signed ? { epoch: open.epoch, slot: open.slot } : {}),
           secondsLeft: Math.max(0, Math.round((open.deadline - nowMs()) / 1000)),
@@ -498,10 +570,10 @@ export function openSecAgg(
       if (
         !exactKeys(body, ['masked']) ||
         !Array.isArray(m) ||
-        m.length !== MODEL_DIM ||
+        m.length !== dimOf(c.r) ||
         !m.every((v) => Number.isInteger(v) && v >= 0 && v < 2 ** 32)
       )
-        return err(422, `masked must be ${MODEL_DIM} unsigned 32-bit integers`);
+        return err(422, `masked must be ${dimOf(c.r)} unsigned 32-bit integers`);
       q.setMasked.run(JSON.stringify(m), roundId, c.me.idx);
       advance(roundId);
       return ok({ accepted: true }, 201);
@@ -579,6 +651,7 @@ export function openSecAgg(
               const s = sets(live.id);
               return {
                 phase: live.phase,
+                purpose: live.purpose,
                 modelVersion: live.model_version,
                 joined: s.all.length,
                 sharedKeys: s.u2.length,
@@ -595,6 +668,7 @@ export function openSecAgg(
         .filter((r) => !OPEN_PHASES.includes(r.phase))
         .map((r) => ({
           outcome: r.phase,
+          purpose: r.purpose,
           modelVersion: r.model_version,
           joined: r.u1,
           sharedKeys: r.u2,
@@ -613,6 +687,22 @@ export function openSecAgg(
         phaseSeconds: config.secaggPhaseSeconds,
         current: counts,
         recent,
+      };
+    },
+
+    auditWanted,
+
+    fairnessReport(version) {
+      const row = q.report.get(version) as
+        | { candidate_version: number; active_version: number; sum: string; phones: number; noise_var: number; rounds: number }
+        | undefined;
+      if (!row) return null;
+      return {
+        candidateVersion: row.candidate_version,
+        activeVersion: row.active_version,
+        rounds: row.rounds,
+        roundsPlanned: config.auditRounds,
+        ...auditReport(JSON.parse(row.sum), { phones: row.phones, noiseVar: row.noise_var }),
       };
     },
 

@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Alert, StyleSheet, Text, TextInput } from 'react-native';
+import { Alert, StyleSheet, Text, TextInput, View } from 'react-native';
+import { eventCost, inWindow, spentNow, WINDOW_DAYS, type LedgerEvent } from '../../core/ledger';
 import type { Consent } from '../../core/engine';
-import { useStore } from '../../state/store';
+import { PRIVACY_BUDGET, useStore } from '../../state/store';
 import { OHTTP_RELAY } from '../../state/serverHttp';
 import { AUTHORITY_PK, TRIGGER_ENDPOINT } from '../../state/upload';
 import { Body, Button, Card, colors, H2, Screen, Subtitle, Title, ToggleRow } from '../../ui/components';
@@ -53,6 +54,8 @@ export default function Privacy() {
         />
       </Card>
 
+      <PrivacyBudget events={state.ledger?.events ?? []} heldBack={state.budgetHeldBack} />
+
       <Card>
         <H2>Waiting to send ({state.outbox.length})</H2>
         <Body muted>
@@ -91,7 +94,8 @@ export default function Privacy() {
         <Body muted>
           The pattern-spotting model on your phone is improved using noisy updates from students who opt in. Your phone
           contributes at most one update per model version. New versions are only released after review by university
-          staff.
+          staff, who first see a fairness check: before release, phones like yours test the new version on their own
+          data and send only noised, combined counts of how it treats different groups of students.
         </Body>
         {state.aggregation === 'secure' ? (
           <Body muted>
@@ -171,7 +175,61 @@ export default function Privacy() {
   );
 }
 
+const EVENT_LABELS: Record<LedgerEvent['kind'], string> = {
+  trigger: 'Weekly summary',
+  model_update: 'Model update',
+  fairness_audit: 'Fairness check',
+};
+const HELD_LABELS: Record<string, string> = {
+  trigger: 'weekly summary',
+  federated_update: 'model update',
+  fairness_eval: 'fairness check',
+};
+
+/** How much privacy this phone has spent over the window, from its own on-device ledger. */
+function PrivacyBudget({ events, heldBack }: { events: LedgerEvent[]; heldBack: { at: string; kinds: string[] } | null }) {
+  const now = new Date();
+  const spent = spentNow({ events }, now);
+  const used = Math.min(1, spent.epsilon / PRIVACY_BUDGET);
+  const recent = inWindow({ events }, now).slice(-4).reverse();
+  const fmt = (x: number) => (x < 10 ? x.toFixed(1) : Math.round(x).toString());
+  return (
+    <Card>
+      <H2>Privacy budget</H2>
+      <Body>
+        Used {fmt(spent.epsilon)} of {PRIVACY_BUDGET} over the last {WINDOW_DAYS} days.
+      </Body>
+      <View
+        accessibilityRole="progressbar"
+        accessibilityLabel="Privacy budget used"
+        accessibilityValue={{ min: 0, max: PRIVACY_BUDGET, now: Math.round(spent.epsilon * 10) / 10 }}
+        style={styles.meter}
+      >
+        <View style={[styles.meterFill, { width: `${used * 100}%`, backgroundColor: used >= 0.9 ? colors.notice : colors.primary }]} />
+      </View>
+      <Body muted>
+        Every summary or update your phone shares reveals a tiny, mathematically bounded amount about you (measured as
+        ε, “epsilon”). Your phone adds these up itself, using the same accounting researchers use, and stops sharing
+        before the total would pass the limit. Older items drop out after {WINDOW_DAYS} days.
+      </Body>
+      {recent.map((e, i) => (
+        <Body key={`${e.at}-${i}`} muted>
+          {EVENT_LABELS[e.kind]} · {new Date(e.at).toLocaleDateString()} · ε {fmt(eventCost(e))} on its own
+        </Body>
+      ))}
+      {heldBack && Date.parse(heldBack.at) > now.getTime() - WINDOW_DAYS * 86_400_000 ? (
+        <Body>
+          Held back to stay within your budget: {[...new Set(heldBack.kinds)].map((k) => HELD_LABELS[k] ?? k).join(', ')} (
+          {new Date(heldBack.at).toLocaleDateString()}).
+        </Body>
+      ) : null}
+    </Card>
+  );
+}
+
 const styles = StyleSheet.create({
+  meter: { height: 10, borderRadius: 5, backgroundColor: colors.border, overflow: 'hidden', marginVertical: 8 },
+  meterFill: { height: '100%', borderTopRightRadius: 4, borderBottomRightRadius: 4 },
   input: {
     borderWidth: 1,
     borderColor: colors.border,
