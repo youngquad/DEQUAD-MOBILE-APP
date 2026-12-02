@@ -20,7 +20,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { applyMeanUpdate } from '../../src/core/federated';
 import { MODEL_DIM } from '../../src/core/risk';
 import { CLAMP, decode } from '../../src/core/secagg/encoding';
-import { verifyAdvert, verifyCertificate, verifyConsistency } from '../../src/core/secagg/identity';
+import { verifyAdvert, verifyConsistency } from '../../src/core/secagg/identity';
+import { epochOf, TOKEN_SLOTS, verifyEpochKey, verifyToken, type EpochKeyStatement } from '../../src/core/secagg/tokens';
 import {
   plainThreshold,
   signedThreshold,
@@ -56,6 +57,10 @@ interface RoundRow {
   model_version: number;
   phase: Phase;
   signed: number;
+  /** Signed rounds: the (day, slot) whose anonymous credentials this round accepts, and that slot's key. */
+  epoch: string | null;
+  slot: number | null;
+  epoch_key: string | null;
   threshold: number | null;
   deadline: number;
   note: string | null;
@@ -69,8 +74,9 @@ interface ClientRow {
   idx: number;
   c_pk: string;
   s_pk: string;
-  /** Signed rounds: the advert as sent (certificate + signature), relayed to peers so they can verify it. */
+  /** Signed rounds: the advert as sent (credential + signature), relayed to peers so they can verify it. */
   advert: string | null;
+  /** Signed rounds: the credential's throwaway key. Unique to this round; says nothing about the phone. */
   device_pk: string | null;
   consistency_sig: string | null;
   shared: number;
@@ -123,7 +129,10 @@ export function openSecAgg(
       note           TEXT,
       result_version INTEGER,
       u1 INTEGER, u2 INTEGER, u3 INTEGER, responders INTEGER,
-      signed         INTEGER NOT NULL DEFAULT 0
+      signed         INTEGER NOT NULL DEFAULT 0,
+      epoch          TEXT,
+      slot           INTEGER,
+      epoch_key      TEXT
     );
     CREATE TABLE IF NOT EXISTS secagg_clients (
       round_id   TEXT NOT NULL,
@@ -154,6 +163,9 @@ export function openSecAgg(
     ['secagg_clients', 'advert', 'TEXT'],
     ['secagg_clients', 'device_pk', 'TEXT'],
     ['secagg_clients', 'consistency_sig', 'TEXT'],
+    ['secagg_rounds', 'epoch', 'TEXT'],
+    ['secagg_rounds', 'slot', 'INTEGER'],
+    ['secagg_rounds', 'epoch_key', 'TEXT'],
   ]) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
     if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
@@ -167,8 +179,10 @@ export function openSecAgg(
     ),
     recent: db.prepare('SELECT * FROM secagg_rounds ORDER BY rowid DESC LIMIT ?'),
     insertRound: db.prepare(
-      `INSERT INTO secagg_rounds (id, model_version, phase, deadline, signed) VALUES (?, ?, 'advertise', ?, ?)`,
+      `INSERT INTO secagg_rounds (id, model_version, phase, deadline, signed, epoch, slot) VALUES (?, ?, 'advertise', ?, ?, ?, ?)`,
     ),
+    slotsUsed: db.prepare('SELECT COUNT(*) AS n FROM secagg_rounds WHERE signed = 1 AND epoch = ?'),
+    setEpochKey: db.prepare('UPDATE secagg_rounds SET epoch_key = ? WHERE id = ? AND epoch_key IS NULL'),
     setPhase: db.prepare('UPDATE secagg_rounds SET phase = ?, deadline = ?, threshold = COALESCE(?, threshold) WHERE id = ?'),
     finish: db.prepare(
       'UPDATE secagg_rounds SET phase = ?, note = ?, result_version = ?, u1 = ?, u2 = ?, u3 = ?, responders = ? WHERE id = ?',
@@ -280,7 +294,18 @@ export function openSecAgg(
       const next = nowMs() + phaseMs;
       const t = r.threshold ?? 0;
       if (r.phase === 'advertise') {
+        // A signed round belongs to one day's slot; credentials for it are worthless tomorrow.
+        if (r.signed && r.epoch !== epochOf(deps.now())) {
+          close(r, 'failed', `The day ended with only ${s.all.length} devices joined`);
+          continue;
+        }
         if (s.all.length < config.roundSize && !expired) return r;
+        if (s.all.length < config.secaggMinClients && r.signed) {
+          // Each phone has one credential per slot, and those who joined have spent theirs.
+          // Wait for more devices rather than burning the slot.
+          q.setPhase.run('advertise', next, null, r.id);
+          return getRound(r.id);
+        }
         if (s.all.length < config.secaggMinClients) {
           close(r, 'failed', `Only ${s.all.length} devices joined (minimum ${config.secaggMinClients})`);
           continue;
@@ -331,8 +356,15 @@ export function openSecAgg(
       }
       if (!open) {
         if (models.candidate()) return ok({ round: null, reason: 'a candidate model is awaiting review' });
+        let epoch: string | null = null;
+        let slot: number | null = null;
+        if (signedMode) {
+          epoch = epochOf(deps.now());
+          slot = (q.slotsUsed.get(epoch) as { n: number }).n;
+          if (slot >= TOKEN_SLOTS) return ok({ round: null, reason: 'all of today’s rounds have run' });
+        }
         const id = randomUUID();
-        q.insertRound.run(id, models.active().version, nowMs() + phaseMs, signedMode ? 1 : 0);
+        q.insertRound.run(id, models.active().version, nowMs() + phaseMs, signedMode ? 1 : 0, epoch, slot);
         open = getRound(id)!;
       }
       return ok({
@@ -342,6 +374,7 @@ export function openSecAgg(
           modelVersion: open.model_version,
           dim: MODEL_DIM,
           signed: !!open.signed,
+          ...(open.signed ? { epoch: open.epoch, slot: open.slot } : {}),
           secondsLeft: Math.max(0, Math.round((open.deadline - nowMs()) / 1000)),
         },
       });
@@ -351,17 +384,33 @@ export function openSecAgg(
       const r = advance(roundId);
       if (!r) return err(404, 'no such round');
       if (r.phase !== 'advertise') return err(410, 'round is no longer accepting devices', { phase: r.phase });
-      const fields = r.signed ? ['cPk', 'sPk', 'cert', 'sig'] : ['cPk', 'sPk'];
+      const fields = r.signed ? ['cPk', 'sPk', 'token', 'epochKey', 'sig'] : ['cPk', 'sPk'];
       if (!exactKeys(body, fields)) return err(422, `body must be exactly { ${fields.join(', ')} }`);
-      const { cPk, sPk, cert, sig } = body as { cPk: unknown; sPk: unknown; cert?: unknown; sig?: unknown };
+      const { cPk, sPk, token: cred, epochKey, sig } = body as {
+        cPk: unknown;
+        sPk: unknown;
+        token?: unknown;
+        epochKey?: unknown;
+        sig?: unknown;
+      };
       if (typeof cPk !== 'string' || typeof sPk !== 'string' || !HEX32.test(cPk) || !HEX32.test(sPk) || cPk === sPk)
         return err(422, 'cPk and sPk must be distinct 32-byte hex keys');
       let devicePk: string | null = null;
+      let keyJson: string | null = null;
       if (r.signed) {
         // Checked here only to turn junk away early; every phone checks the roster again itself.
-        if (!exactKeys(cert, ['v', 'devicePk', 'notAfter', 'sig']) || !verifyCertificate(cert, config.secaggAuthorityKey!, deps.now()))
-          return err(422, 'a valid device certificate is required');
-        devicePk = cert.devicePk;
+        if (
+          !exactKeys(epochKey, ['epoch', 'slot', 'pk', 'sig']) ||
+          !verifyEpochKey(epochKey, config.secaggAuthorityKey!) ||
+          epochKey.epoch !== r.epoch ||
+          epochKey.slot !== r.slot
+        )
+          return err(422, `a key for today’s slot ${r.slot} from the authority is required`);
+        keyJson = JSON.stringify({ epoch: epochKey.epoch, slot: epochKey.slot, pk: epochKey.pk, sig: epochKey.sig });
+        if (r.epoch_key && JSON.parse(r.epoch_key).pk !== epochKey.pk) return err(422, 'slot key differs from this round’s');
+        if (!exactKeys(cred, ['epoch', 'slot', 'ekPk', 'sig']) || !verifyToken(cred, epochKey as EpochKeyStatement))
+          return err(422, 'a valid credential for this round is required');
+        devicePk = cred.ekPk;
         if (!verifyAdvert(devicePk, sig, roundId, cPk, sPk)) return err(422, 'advert signature is invalid');
       }
       const token = randomBytes(24).toString('base64url');
@@ -370,13 +419,14 @@ export function openSecAgg(
         if (all.length >= config.roundSize) return null;
         if (all.some((c) => [c.c_pk, c.s_pk].some((k) => k === cPk || k === sPk))) return 'dup' as const;
         if (devicePk && all.some((c) => c.device_pk === devicePk)) return 'dupDevice' as const;
+        if (keyJson) q.setEpochKey.run(keyJson, roundId);
         const index = all.length + 1;
-        const advert = r.signed ? JSON.stringify({ cert: (body as { cert: unknown }).cert, sig }) : null;
+        const advert = r.signed ? JSON.stringify({ token: cred, sig }) : null;
         q.insertClient.run(roundId, index, hashToken(token), cPk, sPk, advert, devicePk);
         return index;
       });
       if (res === 'dup') return err(409, 'keys already used in this round');
-      if (res === 'dupDevice') return err(409, 'this device has already joined this round');
+      if (res === 'dupDevice') return err(409, 'this credential has already been used in this round');
       if (res === null) return err(410, 'round is full', { phase: 'share' });
       advance(roundId); // the round may now be full
       return ok({ index: res, token }, 201);
@@ -388,6 +438,7 @@ export function openSecAgg(
       if (before(c.r, 'share')) return tooEarly(c.r);
       return ok({
         threshold: c.r.threshold,
+        ...(c.r.epoch_key ? { epochKey: JSON.parse(c.r.epoch_key) } : {}),
         clients: clientsOf(roundId).map((x) => ({
           index: x.idx,
           cPk: x.c_pk,
@@ -535,6 +586,7 @@ export function openSecAgg(
                 confirmed: live.signed ? s.signers.length : null,
                 helpedUnmask: s.responders.length,
                 threshold: live.threshold,
+                slot: live.signed ? live.slot : null,
                 secondsLeft: Math.max(0, Math.round((live.deadline - nowMs()) / 1000)),
               };
             })()
@@ -554,6 +606,8 @@ export function openSecAgg(
       return {
         mode: config.flMode,
         signed: signedMode,
+        slotsPerDay: signedMode ? TOKEN_SLOTS : null,
+        slotsUsedToday: signedMode ? (q.slotsUsed.get(epochOf(deps.now())) as { n: number }).n : null,
         minClients: config.secaggMinClients,
         maxClients: config.roundSize,
         phaseSeconds: config.secaggPhaseSeconds,

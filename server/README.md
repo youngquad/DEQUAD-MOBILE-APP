@@ -187,7 +187,7 @@ weaker than plain mode. Closing the gap needs per-update range proofs or a secur
   Signed rounds (below) stop both.
 - **Sybils.** Without signing, the ingest key ships in the app, so an attacker could join a round with many fake
   phones. If fake phones are more than half of a round, together with the server they could rebuild a real
-  phone's secrets. Signed rounds limit each enrolment code to one phone per round.
+  phone's secrets. Signed rounds limit each enrolled student to one seat per round.
 - **What it does not change.** Each update still carries the same local noise (×1), so the per-update ε shown is
   unchanged and conservative. Secure aggregation would justify **less** noise per phone (distributed DP, where
   the noise in the sum, not each update, gives the guarantee). That changes the privacy budget, so it's a
@@ -209,15 +209,18 @@ else is in the round:
 
 1. **Device certificates.** Each phone makes a long-term Ed25519 signing key (kept in the keychain) and has it
    certified once per term by the **enrolment authority** (`npm run enrol`, below). The app pins the authority's
-   public key at build time.
-2. **Signed adverts.** When joining a round, a phone signs its two round keys together with the round ID. Every
-   phone checks every roster entry: a valid, unexpired certificate from the pinned authority, a valid signature
-   for *this* round, and no device appearing twice. A fake or substituted participant fails these checks, and
-   the phone leaves the round.
-3. **Consistency check.** A new phase between "masked update" and "unmask": each phone signs the survivor list
+   public key at build time. The certificate is only ever shown to the authority, never in a round.
+2. **Anonymous round credentials.** Ahead of time, the phone uses its certificate to collect one credential per
+   round slot from the authority, by blind signature (details below). In a round it shows only that credential:
+   a fresh, single-use key that the authority signed without seeing.
+3. **Signed adverts.** When joining a round, a phone signs its two round keys and the round ID with the
+   credential's key. Every phone checks every roster entry: a valid credential for *this* round's slot under
+   the authority's published key, a valid signature for *this* round, and no credential appearing twice. A fake
+   or substituted participant fails these checks, and the phone leaves the round.
+4. **Consistency check.** A new phase between "masked update" and "unmask": each phone signs the survivor list
    U3 it was given, and signs only one per round. It reveals shares only for that same U3, and only after it
    holds valid signatures on that same list from at least `threshold` roster members.
-4. **Higher threshold.** Signed rounds need more than **two-thirds** of the phones that joined to stay (instead
+5. **Higher threshold.** Signed rounds need more than **two-thirds** of the phones that joined to stay (instead
    of half). Two different survivor stories would each need that many signatures. Honest phones sign only one,
    so with fewer than a third of phones colluding, one of the stories must fail.
 
@@ -245,17 +248,55 @@ Codes are about 59 bits, stored only as hashes, usable once, and rate-limited (1
 address). The authority stores **which codes were used, not which device key it certified**. Certificates last
 `CERT_VALID_DAYS` (default 120, about a term).
 
+### Anonymous credentials (unlinkable participation)
+
+With certificates alone, the aggregation server would see the same device key in every round a phone joins.
+Instead, rounds use one-time credentials made with **blind BLS signatures** on BLS12-381
+(`src/core/secagg/tokens.ts`, `@noble/curves`):
+
+- **Slots.** Rounds are numbered by day (UTC) and slot: at most `TOKEN_SLOTS` (6) signed rounds a day. The
+  authority has a separate BLS key for every (day, slot), derived from its secret, and signs each public key
+  with its pinned Ed25519 key so phones can check it.
+- **Issuing** (`POST /v1/tokens` on the authority). For each upcoming slot, the phone makes a throwaway Ed25519
+  key, hashes (day, slot, key) to a curve point, multiplies it by a random secret, and sends only the result,
+  signed with its certified device key. The authority signs each blinded point with that slot's key, at most
+  once per device per slot. The phone removes the blinding, checks the result against the published slot key,
+  and stores it in an encrypted wallet. It asks for a week ahead (`TOKEN_DAYS_AHEAD`) and tops up when fewer
+  than 3 days are covered, while the app is open rather than right before a round.
+- **Using.** For a round in slot *s* on day *d*, the phone takes the matching credential out of its wallet
+  before sending anything (so it is never shown twice) and uses it as above. The server learns "some enrolled
+  student holds slot *s*", and nothing that repeats between rounds.
+- **One seat per student per round.** The authority signs each slot at most once per device, and a credential
+  for one slot doesn't verify under another slot's key. So a student can't bring two credentials into one
+  round, and a repeated credential is refused.
+- **What each party keeps.** The authority stores only a hash of the device key with the (day, slot) pairs it
+  has served, and forgets them when the day passes. It never stores the blinded points or what it sent back. The
+  aggregation server never sees a certificate.
+
+Rounds and slots, from the server's side: a round opened for slot *s* waits for enough devices rather than
+failing (everyone who joined has spent their credential for *s*), until the day ends. A round that fails after
+devices joined still uses up its slot. After 6 slots, no signed round opens until the next day.
+
+Cost (measured on a laptop): blinding, signing and checking a credential is about 30 ms in total; a refill for
+a week (48 credentials) is about 1.5 s of crypto on the phone, run in small steps so the UI stays responsive.
+In a round, every phone checks all credentials at once (a random linear combination, two pairings), about
+0.1 s for 50 phones. Expect several times slower on a phone.
+
 Measured (core tests, `test/signed.test.ts`, and a browser run):
 
 | Check | Result |
 |---|---|
 | Key-substitution attack | succeeds without signing; signed phones refuse the roster |
 | Two-stories attack with 2 of 9 phones colluding | succeeds without signing; signed phones refuse to unmask |
-| Uncertified device, certificate from another authority, advert replayed from another round, same device twice | refused by phones; turned away by the server at join time |
+| Credential from a made-up authority, credential for another slot, advert replayed from another round, same credential twice | refused by phones; turned away by the server at join time |
+| Authority asked twice for the same slot by one device (even from a fresh install) | issues nothing the second time |
+| Values the server receives from 5 phones in two consecutive rounds | none repeat |
+| Authority's database after issuing | contains no device key, blinded point, signature or credential |
+| A credential signed under a different key from the published one (tagging) | the phone rejects it |
 | A phone signs two different survivor lists | refused |
-| 12 enrolled phones, one dropping out mid-round | exact sum of the 11 survivors |
+| 12 enrolled phones with credentials from the authority, one dropping out mid-round | exact sum of the 11 survivors; each phone spent exactly one credential |
 | Phone built for signed rounds, server running unsigned rounds | phone waits and sends nothing |
-| Real web app: enrol with a code (a wrong code is refused), then one of 10 phones in a signed round | all five phases complete; candidate built from all 10 |
+| Real web app: enrol with a code (a wrong code is refused), collect anonymous credentials, then one of 10 phones in a signed round | 48 credentials (8 days × 6 slots); all five phases complete; candidate built from all 10. The authority's table holds only device hashes and (day, slot) pairs |
 
 **What signing costs, and what it still trusts:**
 - **The enrolment authority must stay separate.** If it colludes with the aggregation server, or is breached,
@@ -263,15 +304,24 @@ Measured (core tests, `test/signed.test.ts`, and a browser run):
   administrators, for example inside the university's identity team rather than the analytics team.
 - **More than two-thirds of phones must finish a round** (versus half), so rounds tolerate fewer dropouts, and
   the guarantee assumes fewer than a third of the enrolled phones in a round collude with the server.
-- **Participation becomes linkable.** The server sees each phone's device key in every round it joins. It
-  deletes them when the round ends, but a malicious server could keep them and learn "the same (pseudonymous)
-  phone took part in rounds 3, 7 and 9". It still learns nothing about the phone's updates. The authority could
-  map device keys to students only if it were changed to log them. Anonymous credentials (for example blind
-  signatures, one token per round) would remove this linkability and are the natural next step.
+- **Unlinkability has limits.** Credentials stop the aggregation server linking rounds by what phones *send*,
+  and the authority never learns which rounds a phone joined. They don't hide the network: a server that logs
+  IP addresses, or timing, could still link rounds. For that, put rounds behind a relay such as Oblivious HTTP
+  (OHTTP) run by a third party. Also:
+  - *Authority and server colluding.* Blinding means even together they can't match a credential to the
+    request it came from. But the authority could hand one student a slot key nobody else has (key tagging).
+    Phones only take part with others who hold the same published key, so the server would then have to fill
+    that round entirely with fake phones, which the authority could also mint. A separate authority remains the
+    key assumption, as above.
+  - *Fewer phones per round.* An anonymity set is the phones in that slot. Small rounds give small sets.
+  - *Slots are spent.* A phone that loses its wallet (reinstall, web reload) can't get the same slots again
+    until the authority forgets them after that day, so it sits out for up to a week.
 - **Poisoning is unchanged.** Signing makes phones accountable for *joining*, not for what they put inside their
-  masked update, so the trade-off above still applies. It does help indirectly: one enrolment code means one
-  phone per round, so an attacker can no longer flood a round.
-- On web, the signing key is kept in memory only, so a page reload means enrolling again (with a new code).
+  masked update, so the trade-off above still applies. It does help indirectly: one credential per student per
+  slot means an attacker can no longer flood a round. Because credentials are anonymous, a phone that sent a bad
+  update can't be traced or banned either.
+- On web, the signing key and wallet are kept in memory only, so a page reload means enrolling again (with a
+  new code).
 
 ## Privacy and security design
 

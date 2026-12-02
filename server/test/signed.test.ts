@@ -26,12 +26,23 @@ import {
   type DeviceIdentity,
 } from '../../src/core/secagg/identity';
 import { advertise } from '../../src/core/secagg/protocol';
-import { newSession, step } from '../../src/core/secagg/session';
+import { newSession, step, type CredentialWallet } from '../../src/core/secagg/session';
+import {
+  blindRequest,
+  blindSign,
+  epochKeyStatement,
+  finishCredential,
+  signTokenRequest,
+  TOKEN_SLOTS,
+  type RoundCredential,
+} from '../../src/core/secagg/tokens';
+import { emptyWallet, refill, take, type Wallet } from '../../src/core/secagg/wallet';
 
 const rb = (n: number) => new Uint8Array(nodeRandom(n));
 const AUTHORITY_SECRET = nodeRandom(32).toString('hex');
 const AUTHORITY_PK = authorityPublicKey(AUTHORITY_SECRET);
 const NOW = Date.UTC(2026, 11, 2, 12);
+const authorityPkOf = (secret: string) => authorityPublicKey(secret);
 
 async function json(res: Response) {
   const t = await res.text();
@@ -43,12 +54,15 @@ async function json(res: Response) {
 }
 
 function enrolmentService(dbPath = ':memory:') {
+  let clock = NOW;
   const config = { ...loadEnrolmentConfig({ AUTHORITY_SECRET_KEY: AUTHORITY_SECRET }), dbPath, rateLimitPerMinute: 1e6 };
   const codes = openCodeStore(dbPath);
-  const app = createEnrolmentApp({ config, codes, now: () => new Date(NOW), clientKey: () => 'c' });
-  const enrol = (body: unknown) =>
-    app.request('/v1/enrol', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-  return { app, codes, enrol };
+  const app = createEnrolmentApp({ config, codes, now: () => new Date(clock), clientKey: () => 'c' });
+  const post = (path: string, body: unknown) =>
+    app.request(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const enrol = (body: unknown) => post('/v1/enrol', body);
+  const http = { post: async (path: string, body: unknown) => { const r = await post(path, body); return { status: r.status, body: await json(r) }; } };
+  return { app, codes, enrol, http, setNow: (t: number) => (clock = t) };
 }
 
 /** Enrol a new phone through the authority's HTTP API, as the app does. */
@@ -114,6 +128,77 @@ function aggregationServer(over: Partial<Config> = {}) {
   return { app, models, secagg, call, tick: (s: number) => (clock += s * 1000) };
 }
 
+/** A phone's wallet, filled from the authority over HTTP exactly as the app does. */
+async function walletFor(svc: ReturnType<typeof enrolmentService>, identity: DeviceIdentity, at = NOW) {
+  svc.setNow(at);
+  // Today's slots only, to keep the tests quick (a real phone holds a week's worth).
+  const r = await refill(emptyWallet(), { post: svc.http.post, identity, authorityPk: AUTHORITY_PK, randomBytes: rb, now: new Date(at), days: 0 });
+  expect(r.error).toBeUndefined();
+  let w: Wallet = r.wallet;
+  const shown: RoundCredential[] = [];
+  const wallet: CredentialWallet = {
+    take(epoch, slot) {
+      const t = take(w, epoch, slot);
+      w = t.wallet;
+      if (t.credential) shown.push(t.credential);
+      return t.credential;
+    },
+  };
+  return { wallet, shown, held: () => w };
+}
+
+describe('anonymous credentials from the authority', () => {
+  it('issues one credential per day and slot for the week ahead, and never the same slot twice', async () => {
+    const svc = enrolmentService();
+    const id = await enrolPhone(svc);
+    const first = await refill(emptyWallet(), { post: svc.http.post, identity: id, authorityPk: AUTHORITY_PK, randomBytes: rb, now: new Date(NOW) });
+    expect(first.error).toBeUndefined();
+    expect(first.added).toBe(8 * TOKEN_SLOTS); // today + 7 days
+    // A fresh wallet (app reinstalled, or a phone trying for extra seats) gets nothing for slots already served.
+    const again = await refill(emptyWallet(), { post: svc.http.post, identity: id, authorityPk: AUTHORITY_PK, randomBytes: rb, now: new Date(NOW) });
+    expect(again.added).toBe(0);
+    // A refill a day later only adds the newly reachable day.
+    svc.setNow(NOW + 86_400_000);
+    const later = await refill(first.wallet, { post: svc.http.post, identity: id, authorityPk: AUTHORITY_PK, randomBytes: rb, now: new Date(NOW + 86_400_000) });
+    expect(later.added).toBe(TOKEN_SLOTS);
+  });
+
+  it('requires a valid certificate, a fresh signature, and in-range slots', async () => {
+    const svc = enrolmentService();
+    const id = await enrolPhone(svc);
+    const req = [blindRequest('2026-12-02', 0, rb).request];
+    expect((await svc.http.post('/v1/tokens', signTokenRequest(id, req, new Date(NOW)))).status).toBe(200);
+    const stale = signTokenRequest(id, [blindRequest('2026-12-02', 1, rb).request], new Date(NOW - 10 * 60_000));
+    expect((await svc.http.post('/v1/tokens', stale)).status).toBe(403);
+    const k = signingKeyPair(rb);
+    const forged = { secretKey: k.secretKey, cert: issueCertificate(signingKeyPair(rb).secretKey, k.publicKey, '2027-01-31') };
+    expect((await svc.http.post('/v1/tokens', signTokenRequest(forged, [blindRequest('2026-12-02', 1, rb).request], new Date(NOW)))).status).toBe(403);
+    const tampered = signTokenRequest(id, [blindRequest('2026-12-02', 1, rb).request], new Date(NOW));
+    tampered.requests[0].slot = 2;
+    expect((await svc.http.post('/v1/tokens', tampered)).status).toBe(403);
+    for (const bad of [
+      blindRequest('2026-12-01', 0, rb).request, // yesterday
+      blindRequest('2026-12-20', 0, rb).request, // too far ahead
+      blindRequest('2026-12-02', TOKEN_SLOTS, rb).request,
+    ])
+      expect((await svc.http.post('/v1/tokens', signTokenRequest(id, [bad], new Date(NOW)))).status).toBe(422);
+  });
+
+  it('keeps no record that could link a credential to the phone it was issued to', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'enrol-test-'));
+    const svc = enrolmentService(join(dir, 'enrol.db'));
+    const id = await enrolPhone(svc);
+    const pending = blindRequest('2026-12-02', 3, rb);
+    const res = await svc.http.post('/v1/tokens', signTokenRequest(id, [pending.request], new Date(NOW)));
+    const cred = finishCredential(pending, res.body.tokens[0].blindSig, res.body.epochKeys[0], AUTHORITY_PK);
+    const db = new DatabaseSync(join(dir, 'enrol.db'));
+    const dump = JSON.stringify(db.prepare('SELECT * FROM issued').all()) + JSON.stringify(db.prepare('SELECT * FROM enrolment_codes').all());
+    expect(dump).toContain('2026-12-02');
+    for (const v of [id.cert.devicePk, pending.request.blinded, res.body.tokens[0].blindSig, cred.token.ekPk, cred.token.sig])
+      expect(dump).not.toContain(v);
+  });
+});
+
 describe('signed rounds over HTTP', () => {
   it('twelve enrolled phones complete a signed round; one drops out after sharing keys', async () => {
     const svc = enrolmentService();
@@ -127,7 +212,7 @@ describe('signed rounds over HTTP', () => {
           x: [1, ...Array.from({ length: MODEL_DIM - 2 }, () => Math.abs(gaussian(rng))), 1],
           y: (rng() < 0.3 ? 1 : 0) as 0 | 1,
         }));
-        return { id: await enrolPhone(svc), update: clientUpdate(DEFAULT_MODEL, examples, rng)!, session: newSession(`p${i}`), done: false, offline: false };
+        return { creds: await walletFor(svc, await enrolPhone(svc)), update: clientUpdate(DEFAULT_MODEL, examples, rng)!, session: newSession(`p${i}`), done: false, offline: false };
       }),
     );
     expect((await srv.call('GET', '/v1/secagg/round')).body.round.signed).toBe(true);
@@ -136,7 +221,7 @@ describe('signed rounds over HTTP', () => {
     for (let iter = 0; iter < 60 && phones.some((p) => !p.done && !p.offline); iter++) {
       for (const p of phones) {
         if (p.done || p.offline) continue;
-        const r = await step(http, p.session, p.update, rb, policy, p.id);
+        const r = await step(http, p.session, p.update, rb, policy, p.creds.wallet);
         statuses.add(r.status);
         if (r.kind === 'continue') {
           p.session = r.session;
@@ -158,33 +243,98 @@ describe('signed rounds over HTTP', () => {
       expect(w).toBeCloseTo(DEFAULT_MODEL.weights[j] - 0.5 * (used.reduce((s, d) => s + d[j], 0) / used.length), 4),
     );
     expect(srv.secagg.status()).toMatchObject({ signed: true, recent: [expect.objectContaining({ outcome: 'done', helpedUnmask: 11 })] });
+    // Each phone showed exactly one credential, for today's first slot, and still holds the rest.
+    for (const p of phones) {
+      expect(p.creds.shown.map((c) => [c.token.epoch, c.token.slot])).toEqual([['2026-12-02', 0]]);
+      expect(p.creds.held().credentials).toHaveLength(TOKEN_SLOTS - 1);
+    }
   });
 
-  it('turns away adverts without a valid certificate or signature, and the same device twice', async () => {
+  it('the server cannot link one phone across rounds: nothing it receives repeats', async () => {
+    const svc = enrolmentService();
+    const srv = aggregationServer({ roundSize: 5, secaggMinClients: 5 });
+    const received: string[][] = [[], []];
+    let round = 0;
+    const leaves = (v: unknown): string[] =>
+      typeof v === 'object' && v !== null ? Object.values(v).flatMap(leaves) : typeof v === 'string' ? [v] : [];
+    const http = {
+      get: (p: string, t?: string) => srv.call('GET', p, undefined, t),
+      post: (p: string, b: unknown, t?: string) => {
+        received[round].push(...leaves(b));
+        return srv.call('POST', p, b, t);
+      },
+    };
+    const policy = { minClients: 3, authorityPk: AUTHORITY_PK, now: new Date(NOW) };
+    const phones = await Promise.all(Array.from({ length: 5 }, async () => walletFor(svc, await enrolPhone(svc))));
+    for (round = 0; round < 2; round++) {
+      const info = (await srv.call('GET', '/v1/secagg/round')).body.round;
+      expect(info).toMatchObject({ signed: true, epoch: '2026-12-02', slot: round });
+      const update = clientUpdate(DEFAULT_MODEL, [{ x: [1, 1, 1, 1, 1, 1, 1], y: 1 }], mulberry32(round))!;
+      for (const [i, p] of phones.entries())
+        expect((await step(http, newSession(`p${i}`), update, rb, policy, p.wallet)).status).toBe('Joined a round');
+      srv.tick(301); // nobody shares keys: the round fails and the next slot can open
+    }
+    const shared = received[1].filter((v) => received[0].includes(v) && !['2026-12-02'].includes(v));
+    // Only the slot key (the same for every phone in a slot) could repeat, and here even that differs.
+    expect(shared).toEqual([]);
+    for (const p of phones) expect(p.shown.map((c) => c.token.slot)).toEqual([0, 1]);
+  });
+
+  it('waits for devices rather than burning a slot, and opens slots in order until the day runs out', async () => {
+    const svc = enrolmentService();
+    const srv = aggregationServer({ secaggMinClients: 5 });
+    const first = (await srv.call('GET', '/v1/secagg/round')).body.round;
+    expect(first).toMatchObject({ epoch: '2026-12-02', slot: 0 });
+    srv.tick(301); // nobody joined: the same round keeps waiting
+    expect((await srv.call('GET', '/v1/secagg/round')).body.round.id).toBe(first.id);
+    srv.tick(86_400); // the day ends: that round fails and tomorrow starts at slot 0
+    expect((await srv.call('GET', '/v1/secagg/round')).body.round).toMatchObject({ epoch: '2026-12-03', slot: 0 });
+
+    // Rounds that fail after devices joined use up their slot; after TOKEN_SLOTS of them, nothing until tomorrow.
+    const update = clientUpdate(DEFAULT_MODEL, [{ x: [1, 1, 1, 1, 1, 1, 1], y: 1 }], mulberry32(1))!;
+    const http = { get: (p: string, t?: string) => srv.call('GET', p, undefined, t), post: (p: string, b: unknown, t?: string) => srv.call('POST', p, b, t) };
+    const day2 = NOW + 86_400_000 + 301_000;
+    const phones = await Promise.all(Array.from({ length: 5 }, async () => walletFor(svc, await enrolPhone(svc), day2)));
+    const policy = { minClients: 3, authorityPk: AUTHORITY_PK, now: new Date(day2) };
+    for (let slot = 0; slot < TOKEN_SLOTS; slot++) {
+      expect((await srv.call('GET', '/v1/secagg/round')).body.round).toMatchObject({ epoch: '2026-12-03', slot });
+      for (const [i, p] of phones.entries())
+        expect((await step(http, newSession(`p${i}`), update, rb, policy, p.wallet)).status).toBe('Joined a round');
+      srv.tick(301); // advertising closes with 5 devices
+      await srv.call('GET', '/v1/secagg/round');
+      srv.tick(301); // nobody shares keys: the round fails
+    }
+    expect((await srv.call('GET', '/v1/secagg/round')).body).toMatchObject({ round: null, reason: expect.stringMatching(/today/) });
+    expect(srv.secagg.status()).toMatchObject({ slotsPerDay: TOKEN_SLOTS, slotsUsedToday: TOKEN_SLOTS });
+  });
+
+  it('turns away adverts without a valid credential for this slot, and the same credential twice', async () => {
     const svc = enrolmentService();
     const srv = aggregationServer();
     const round = (await srv.call('GET', '/v1/secagg/round')).body.round;
     const path = `/v1/secagg/rounds/${round.id}/advertise`;
-    const id = await enrolPhone(svc);
+    const { held } = await walletFor(svc, await enrolPhone(svc));
+    const cred = (slot: number) => held().credentials.find((c) => c.token.epoch === '2026-12-02' && c.token.slot === slot)!;
 
-    expect((await srv.call('POST', path, advertise(round.id, 7, rb).message)).status).toBe(422); // unsigned
-    const rogue = signingKeyPair(rb);
-    const k = signingKeyPair(rb);
-    const forged = { secretKey: k.secretKey, cert: issueCertificate(rogue.secretKey, k.publicKey, '2027-01-31') };
+    expect((await srv.call('POST', path, advertise(round.id, 7, rb).message)).status).toBe(422); // no credential
+    // A credential from a key the server made up itself.
+    const rogue = signingKeyPair(rb).secretKey;
+    const p = blindRequest('2026-12-02', 0, rb);
+    const forged = finishCredential(p, blindSign(rogue, '2026-12-02', 0, p.request.blinded), epochKeyStatement(rogue, '2026-12-02', 0), authorityPkOf(rogue));
     expect((await srv.call('POST', path, advertise(round.id, 7, rb, forged).message)).status).toBe(422);
-    const wrongRound = advertise('other-round', 7, rb, id).message;
-    expect((await srv.call('POST', path, wrongRound)).status).toBe(422);
-    expect((await srv.call('POST', path, advertise(round.id, 7, rb, id).message)).status).toBe(201);
-    expect((await srv.call('POST', path, advertise(round.id, 7, rb, id).message)).status).toBe(409);
+    expect((await srv.call('POST', path, advertise(round.id, 7, rb, cred(1)).message)).status).toBe(422); // wrong slot
+    expect((await srv.call('POST', path, advertise('other-round', 7, rb, cred(0)).message)).status).toBe(422); // replayed
+    expect((await srv.call('POST', path, advertise(round.id, 7, rb, cred(0)).message)).status).toBe(201);
+    expect((await srv.call('POST', path, advertise(round.id, 7, rb, cred(0)).message)).status).toBe(409);
   });
 
   it('a phone built for signed rounds will not join an unsigned server (no downgrade)', async () => {
     const svc = enrolmentService();
-    const id = await enrolPhone(svc);
+    const { wallet } = await walletFor(svc, await enrolPhone(svc));
     const srv = aggregationServer({ secaggAuthorityKey: null });
     const http = { get: (p: string, t?: string) => srv.call('GET', p, undefined, t), post: (p: string, b: unknown, t?: string) => srv.call('POST', p, b, t) };
     const update = clientUpdate(DEFAULT_MODEL, [{ x: [1, 1, 1, 1, 1, 1, 1], y: 1 }], mulberry32(1))!;
-    const r = await step(http, newSession('x'), update, rb, { minClients: 3, authorityPk: AUTHORITY_PK }, id);
+    const r = await step(http, newSession('x'), update, rb, { minClients: 3, authorityPk: AUTHORITY_PK }, wallet);
     expect(r).toMatchObject({ kind: 'continue', status: 'Waiting for a signed round' });
     expect(srv.secagg.status().current).toMatchObject({ joined: 0 });
   });

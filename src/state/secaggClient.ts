@@ -15,26 +15,34 @@ import { Platform } from 'react-native';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { bytesToHex, hexToBytes, open, seal } from '../core/secagg/crypto';
 import { signingKeyPair, verifyCertificate, type DeviceCertificate, type DeviceIdentity } from '../core/secagg/identity';
-import type { Http, Session } from '../core/secagg/session';
+import type { CredentialWallet, Http, Session } from '../core/secagg/session';
+import { daysCovered, emptyWallet, needsRefill, prune, refill, take, type Wallet } from '../core/secagg/wallet';
 import { AUTHORITY_PK, ENROL_ENDPOINT, INGEST_KEY, TRIGGER_ENDPOINT } from './upload';
 
 const KEY_NAME = 'dequad.secagg.key';
+const WALLET_KEY_NAME = 'dequad.wallet.key';
+const WALLET_NAME = 'dequad.wallet.v1';
+const WALLET_AAD = utf8ToBytes(WALLET_NAME);
 const SESSION_NAME = 'dequad.secagg.session.v1';
 const AAD = utf8ToBytes(SESSION_NAME);
 
 export const randomBytes = (n: number) => Crypto.getRandomBytes(n);
 
-let memoryKey: Uint8Array | null = null;
-async function storageKey(): Promise<Uint8Array> {
-  if (Platform.OS === 'web') return (memoryKey ??= randomBytes(32));
-  const existing = await SecureStore.getItemAsync(KEY_NAME);
+const memoryKeys = new Map<string, Uint8Array>();
+async function keychainKey(name: string): Promise<Uint8Array> {
+  if (Platform.OS === 'web') {
+    if (!memoryKeys.has(name)) memoryKeys.set(name, randomBytes(32));
+    return memoryKeys.get(name)!;
+  }
+  const existing = await SecureStore.getItemAsync(name);
   if (existing) return hexToBytes(existing);
   const key = randomBytes(32);
-  await SecureStore.setItemAsync(KEY_NAME, bytesToHex(key), {
+  await SecureStore.setItemAsync(name, bytesToHex(key), {
     keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
   });
   return key;
 }
+const storageKey = () => keychainKey(KEY_NAME);
 
 export async function loadSession(): Promise<Session | null> {
   try {
@@ -58,7 +66,7 @@ export async function saveSession(session: Session | null): Promise<void> {
 
 /** Forget the session and the key (used by "Delete everything" and when consent is withdrawn). */
 export async function clearSecAgg(): Promise<void> {
-  memoryKey = null;
+  memoryKeys.delete(KEY_NAME);
   await AsyncStorage.removeItem(SESSION_NAME).catch(() => {});
   if (Platform.OS !== 'web') await SecureStore.deleteItemAsync(KEY_NAME).catch(() => {});
 }
@@ -153,6 +161,95 @@ export async function enrolDevice(code: string): Promise<EnrolResult> {
 
 export async function clearIdentity(): Promise<void> {
   memoryIdentityKey = null;
+  await clearWallet();
   await AsyncStorage.removeItem(CERT_KEY).catch(() => {});
   if (Platform.OS !== 'web') await SecureStore.deleteItemAsync(IDENTITY_KEY).catch(() => {});
 }
+
+// ---- Anonymous round credentials ---------------------------------------------
+//
+// Each credential is good for one round, so the wallet is encrypted like the
+// session, under its own keychain key: withdrawing consent forgets round
+// secrets but keeps the wallet (the authority won't re-issue a slot it has
+// served); "Delete everything" removes both.
+
+let walletLock: Promise<unknown> = Promise.resolve();
+/** Wallet reads and writes go one at a time, so a refill and a round can't clobber each other. */
+function withWallet<T>(fn: (w: Wallet) => Promise<{ wallet: Wallet; result: T }>): Promise<T> {
+  const run = walletLock.then(async () => {
+    const { wallet, result } = await fn(await loadWallet());
+    await saveWallet(wallet);
+    return result;
+  });
+  walletLock = run.catch(() => {});
+  return run;
+}
+
+async function loadWallet(): Promise<Wallet> {
+  try {
+    const raw = await AsyncStorage.getItem(WALLET_NAME);
+    if (!raw) return emptyWallet();
+    const plain = open(await keychainKey(WALLET_KEY_NAME), hexToBytes(raw), WALLET_AAD);
+    return JSON.parse(new TextDecoder().decode(plain)) as Wallet;
+  } catch {
+    return emptyWallet();
+  }
+}
+
+async function saveWallet(w: Wallet): Promise<void> {
+  const sealed = seal(await keychainKey(WALLET_KEY_NAME), utf8ToBytes(JSON.stringify(w)), WALLET_AAD, randomBytes);
+  await AsyncStorage.setItem(WALLET_NAME, bytesToHex(sealed));
+}
+
+async function clearWallet(): Promise<void> {
+  memoryKeys.delete(WALLET_KEY_NAME);
+  await AsyncStorage.removeItem(WALLET_NAME).catch(() => {});
+  if (Platform.OS !== 'web') await SecureStore.deleteItemAsync(WALLET_KEY_NAME).catch(() => {});
+}
+
+export interface WalletSummary {
+  credentials: number;
+  daysCovered: number;
+  error?: string;
+}
+
+/** Top up the wallet from the authority if fewer than a few days are covered. */
+export function refillWallet(identity: DeviceIdentity, now = new Date()): Promise<WalletSummary> {
+  return withWallet(async (w) => {
+    let wallet = prune(w, now);
+    let error: string | undefined;
+    if (AUTHORITY_PK && ENROL_ENDPOINT && needsRefill(wallet, now)) {
+      const r = await refill(wallet, {
+        post: async (path, body) => {
+          try {
+            const res = await fetch(`${ENROL_ENDPOINT}${path}`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+            return { status: res.status, body: await res.json().catch(() => null) };
+          } catch {
+            return null;
+          }
+        },
+        identity,
+        authorityPk: AUTHORITY_PK,
+        randomBytes,
+        now,
+        yieldTo: () => new Promise((res) => setTimeout(res, 0)),
+      });
+      wallet = r.wallet;
+      error = r.error;
+    }
+    return { wallet, result: { credentials: wallet.credentials.length, daysCovered: daysCovered(wallet, now), error } };
+  });
+}
+
+/** The wallet handed to the round state machine: taking a credential removes it for good. */
+export const credentialWallet: CredentialWallet = {
+  take: (epoch, slot) =>
+    withWallet(async (w) => {
+      const t = take(w, epoch, slot);
+      return { wallet: t.wallet, result: t.credential };
+    }),
+};

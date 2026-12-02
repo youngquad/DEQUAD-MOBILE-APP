@@ -20,6 +20,9 @@ import type { DeviceIdentity } from '../core/secagg/identity';
 import { DEFAULT_CLIENT_POLICY } from '../core/secagg/protocol';
 import {
   clearIdentity,
+  credentialWallet,
+  refillWallet,
+  type WalletSummary,
   clearSecAgg,
   enrolDevice,
   http as secaggHttp,
@@ -209,6 +212,8 @@ interface Ctx {
   secaggStatus: string | null;
   /** Signed rounds: this device's certificate, if enrolled. */
   identity: DeviceIdentity | null;
+  /** Signed rounds: how many anonymous round credentials this device holds. */
+  wallet: WalletSummary | null;
   enrol: (code: string) => Promise<EnrolResult>;
   /** "Delete everything": app data, round secrets and the device identity. */
   wipeAll: () => void;
@@ -326,9 +331,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   // Runs are chained so two loops never drive the same session at once.
   const [secaggStatus, setSecaggStatus] = useState<string | null>(null);
   const [identity, setIdentity] = useState<DeviceIdentity | null>(null);
+  const [wallet, setWallet] = useState<WalletSummary | null>(null);
+  const refreshWallet = useCallback((id: DeviceIdentity) => {
+    refillWallet(id).then(setWallet, () => {});
+  }, []);
   useEffect(() => {
     loadIdentity().then(setIdentity);
   }, []);
+  // Keep a few days of anonymous credentials in hand. Ask while the app is open,
+  // not just before a round, so the time of asking says nothing about which round follows.
+  useEffect(() => {
+    if (!identity) {
+      setWallet(null);
+      return;
+    }
+    let cancelled = false;
+    const top = () => refillWallet(identity).then((w) => !cancelled && setWallet(w), () => {});
+    top();
+    const timer = setInterval(top, 6 * 60 * 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [identity]);
   const enrol = useCallback(async (code: string) => {
     const r = await enrolDevice(code);
     if (r.ok) setIdentity(r.identity);
@@ -358,8 +383,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       let session: Session | null = await loadSession();
       if (!session || session.outboxId !== item.id) session = newSession(item.id);
       while (!cancelled) {
-        const r = await step(secaggHttp, session, item.payload as FederatedUpdate, randomBytes, policy, identity ?? undefined);
+        const r = await step(secaggHttp, session, item.payload as FederatedUpdate, randomBytes, policy, identity ? credentialWallet : undefined);
         setSecaggStatus(r.status);
+        // Joining spent a credential: refresh the count shown (and top up if it's running low).
+        if (identity && r.kind === 'continue' && r.status === 'Joined a round') refreshWallet(identity);
         if (r.kind === 'continue') {
           session = r.session;
           await saveSession(session); // persist before waiting, even if this loop is being stopped
@@ -403,8 +430,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [state.persona]);
 
   const value = useMemo(
-    () => ({ state, assessment, dispatch, log, loadDemoData, secaggStatus, identity, enrol, wipeAll }),
-    [state, assessment, log, loadDemoData, secaggStatus, identity, enrol, wipeAll],
+    () => ({ state, assessment, dispatch, log, loadDemoData, secaggStatus, identity, wallet, enrol, wipeAll }),
+    [state, assessment, log, loadDemoData, secaggStatus, identity, wallet, enrol, wipeAll],
   );
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

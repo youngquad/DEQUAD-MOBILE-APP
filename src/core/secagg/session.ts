@@ -12,7 +12,7 @@
  */
 import type { FederatedUpdate } from '../types';
 import type { RandomBytes } from './crypto';
-import type { DeviceIdentity } from './identity';
+import type { RoundCredential } from './tokens';
 import {
   advertise,
   consistencyCheck,
@@ -29,6 +29,15 @@ export interface HttpResult {
   status: number;
   body: any;
 }
+/**
+ * Where the phone keeps its anonymous credentials. `take` must REMOVE the
+ * credential it returns (and persist that), so a credential is never shown in
+ * two rounds: showing it twice would link them.
+ */
+export interface CredentialWallet {
+  take(epoch: string, slot: number): Promise<RoundCredential | undefined> | RoundCredential | undefined;
+}
+
 /** Resolve to null on a network error. `token` goes in the `x-round-token` header. */
 export interface Http {
   get(path: string, token?: string): Promise<HttpResult | null>;
@@ -71,7 +80,7 @@ export async function step(
   randomBytes: RandomBytes,
   policy: ClientPolicy = DEFAULT_CLIENT_POLICY,
   /** Required when `policy.authorityPk` is set (signed rounds). */
-  identity?: DeviceIdentity,
+  wallet?: CredentialWallet,
 ): Promise<StepResult> {
   /** This round is over for us without a result; try a fresh round later (a failed round reveals nothing). */
   const restart = (status: string): StepResult =>
@@ -99,7 +108,7 @@ export async function step(
     const r = await http.get('/v1/secagg/round');
     if (!r || r.status !== 200) return goOn(session, WAIT.retry, 'Server unreachable; will retry');
     const round = r.body?.round as
-      | { id: string; phase: string; modelVersion: number; dim: number; signed?: boolean; secondsLeft: number }
+      | { id: string; phase: string; modelVersion: number; dim: number; signed?: boolean; epoch?: string; slot?: number; secondsLeft: number }
       | null;
     if (!round) return goOn(session, WAIT.idle, 'No round open right now');
     if (round.modelVersion > update.modelVersion) return { kind: 'stale', status: 'A newer model is available' };
@@ -108,9 +117,16 @@ export async function step(
     // A phone built for the malicious-server model never accepts a downgrade to unsigned rounds.
     if (policy.authorityPk && !round.signed) return goOn(session, WAIT.idle, 'Waiting for a signed round');
     if (round.signed && !policy.authorityPk) return goOn(session, WAIT.idle, 'This app version can’t join signed rounds');
-    if (round.signed && !identity) return goOn(session, WAIT.idle, 'Enrol this device to take part');
+    if (round.signed && !wallet) return goOn(session, WAIT.idle, 'Enrol this device to take part');
     if (round.phase !== 'advertise') return goOn(session, WAIT.retry, 'A round is in progress; waiting for the next one');
-    const a = advertise(round.id, round.dim, randomBytes, round.signed ? identity : undefined);
+    let credential: RoundCredential | undefined;
+    if (round.signed) {
+      if (typeof round.epoch !== 'string' || !Number.isInteger(round.slot)) return goOn(session, WAIT.retry, 'Server sent an invalid round');
+      // Taken out of the wallet now, before anything is sent: a credential is shown at most once.
+      credential = await wallet!.take(round.epoch, round.slot!);
+      if (!credential) return goOn(session, WAIT.idle, 'No credential for this round; will join a later one');
+    }
+    const a = advertise(round.id, round.dim, randomBytes, credential);
     const j = await http.post(`/v1/secagg/rounds/${round.id}/advertise`, a.message);
     if (!j || j.status !== 201) return goOn(session, WAIT.retry, 'Could not join; will retry');
     a.state.index = j.body.index;
@@ -149,8 +165,8 @@ export async function step(
         const r = await fetchPhase('survivors', 'Waiting for other devices’ updates');
         if (r.wait) return r.wait;
         if (client.signed) {
-          if (!identity) throw new Error('device identity missing');
-          const c = consistencyCheck(client, r.body.u3, identity);
+          if (!client.signerKey) throw new Error('credential key missing');
+          const c = consistencyCheck(client, r.body.u3, { secretKey: client.signerKey });
           return send(c.state, 'consistency', c.message, 'Confirming who is still in the round');
         }
         const u = unmask(client, r.body.u3);

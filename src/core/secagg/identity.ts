@@ -7,7 +7,9 @@
  * aggregation server (in production: behind university SSO, one certificate
  * per student). Phones pin the authority's public key at build time.
  *
- * Two statements are signed in each round:
+ * The certificate is only shown to the authority, to collect anonymous round
+ * credentials (tokens.ts). In a round, each credential's throwaway key signs
+ * two statements:
  *   - the advert: "in round R my keys are (cPk, sPk)", so the server can't
  *     substitute its own keys and read or forge shares;
  *   - the consistency check: "in round R the survivors are U3", so the server

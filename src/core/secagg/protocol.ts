@@ -15,8 +15,10 @@
  *                  dropped out after step 2, reveal its s_sk share. Never both.
  *
  * Signed mode (malicious server): pass `policy.authorityPk`. Then every advert
- * must carry a device certificate from the enrolment authority and a signature
- * over the round's keys, the threshold must exceed 2n/3, and before step 4
+ * must carry an anonymous round credential (tokens.ts: a blind signature from
+ * the enrolment authority, valid for this round's slot only) and a signature
+ * over the round's keys by the credential's throwaway key, the threshold must
+ * exceed 2n/3, and before step 4
  * each client signs the survivor set U3 (`consistencyCheck`) and only unmasks
  * once it holds valid signatures from at least `threshold` roster members on
  * the SAME U3. A server that tells different clients different survivor sets,
@@ -39,29 +41,25 @@ import {
   type RandomBytes,
 } from './crypto';
 import { addInto, encode } from './encoding';
-import {
-  signAdvert,
-  signConsistency,
-  verifyAdvert,
-  verifyCertificate,
-  verifyConsistency,
-  type DeviceCertificate,
-  type DeviceIdentity,
-} from './identity';
+import { signAdvert, signConsistency, verifyAdvert, verifyConsistency } from './identity';
+import { verifyEpochKey, verifyTokens, type EpochKeyStatement, type RoundCredential, type RoundToken } from './tokens';
 
 // ---- Wire formats ----------------------------------------------------------
 
 export interface AdvertiseMessage {
   cPk: string;
   sPk: string;
-  /** Signed mode only: the device certificate and its signature over (roundId, cPk, sPk). */
-  cert?: DeviceCertificate;
+  /** Signed mode only: an anonymous credential for this round, the slot's key, and a signature over (roundId, cPk, sPk). */
+  token?: RoundToken;
+  epochKey?: EpochKeyStatement;
   sig?: string;
 }
 export interface RosterEntry extends AdvertiseMessage {
   index: number;
 }
 export interface Roster {
+  /** Signed mode: the authority's key for this round's slot; every token must verify under it. */
+  epochKey?: EpochKeyStatement;
   threshold: number;
   clients: RosterEntry[];
 }
@@ -104,6 +102,10 @@ export interface ClientState {
   signed?: boolean;
   /** Signed mode: the one survivor set this client has signed. */
   checkedFor?: number[];
+  /** Signed mode: the slot key this client's own credential was issued under. */
+  epochKey?: EpochKeyStatement;
+  /** Signed mode: the credential's throwaway signing key, used once more for the consistency check. */
+  signerKey?: string;
   threshold?: number;
   roster?: RosterEntry[];
   u2?: number[];
@@ -138,7 +140,7 @@ const sameSet = (a: number[], b: number[]) => {
 };
 
 /** Step 1. Generate this round's key pairs. Send `message`; store `state` (it holds secrets). */
-export function advertise(roundId: string, dim: number, randomBytes: RandomBytes, identity?: DeviceIdentity) {
+export function advertise(roundId: string, dim: number, randomBytes: RandomBytes, credential?: RoundCredential) {
   const c = keyPair(randomBytes);
   const s = keyPair(randomBytes);
   const state: ClientState = {
@@ -150,9 +152,12 @@ export function advertise(roundId: string, dim: number, randomBytes: RandomBytes
     phase: 'advertised',
   };
   const message: AdvertiseMessage = { cPk: bytesToHex(c.publicKey), sPk: bytesToHex(s.publicKey) };
-  if (identity) {
-    message.cert = identity.cert;
-    message.sig = signAdvert(identity.secretKey, roundId, message.cPk, message.sPk);
+  if (credential) {
+    message.token = credential.token;
+    message.epochKey = credential.epochKey;
+    message.sig = signAdvert(credential.secretKey, roundId, message.cPk, message.sPk);
+    state.epochKey = credential.epochKey;
+    state.signerKey = credential.secretKey;
   }
   return { state, message };
 }
@@ -184,14 +189,21 @@ export function shareKeys(
   const signed = !!policy.authorityPk;
   if (signed) {
     if (t < signedThreshold(n)) throw new Error('unsafe threshold for a signed round');
-    const now = policy.now ?? new Date();
-    for (const c of roster.clients) {
-      if (!verifyCertificate(c.cert, policy.authorityPk!, now)) throw new Error(`participant ${c.index} has no valid certificate`);
-      if (!verifyAdvert(c.cert.devicePk, c.sig, state.roundId, c.cPk, c.sPk))
+    // The round's slot key must be the authority's, and the one our own credential came from
+    // (so a misbehaving authority can't put us in a round of specially keyed tokens).
+    const k = roster.epochKey;
+    if (!verifyEpochKey(k, policy.authorityPk!)) throw new Error('round has no valid authority key');
+    const mine = state.epochKey;
+    if (!mine || k.pk !== mine.pk || k.epoch !== mine.epoch || k.slot !== mine.slot)
+      throw new Error('round key differs from my credential’s');
+    if (roster.clients.some((c) => !c.token)) throw new Error('a participant has no valid credential');
+    if (!verifyTokens(roster.clients.map((c) => c.token), k, randomBytes))
+      throw new Error('a participant has no valid credential');
+    for (const c of roster.clients)
+      if (!verifyAdvert(c.token!.ekPk, c.sig, state.roundId, c.cPk, c.sPk))
         throw new Error(`participant ${c.index} did not sign its keys`);
-    }
-    const devices = roster.clients.map((c) => c.cert!.devicePk);
-    if (new Set(devices).size !== n) throw new Error('a device appears twice in the roster');
+    // One credential per student per slot: a repeated credential means someone took two seats.
+    if (new Set(roster.clients.map((c) => c.token!.ekPk)).size !== n) throw new Error('a credential appears twice in the roster');
   }
   const indices = roster.clients.map((c) => c.index);
   if (new Set(indices).size !== n || indices.some((i) => !Number.isInteger(i) || i < 1 || i > MAX_SHARES))
@@ -292,14 +304,14 @@ function checkSurvivors(state: ClientState, u3In: number[]) {
 export function consistencyCheck(
   state: ClientState,
   u3In: number[],
-  identity: DeviceIdentity,
+  signer: { secretKey: string },
 ): { state: ClientState; message: ConsistencyMessage } {
   if (!state.signed || !state.u2 || !state.threshold) throw new Error('not a signed round');
   const u3 = checkSurvivors(state, u3In);
   if (state.phase === 'checked' || state.phase === 'unmasked') {
     if (!sameSet(state.checkedFor ?? [], u3)) throw new Error('already signed a different U3');
   } else if (state.phase !== 'masked') throw new Error('not ready for the consistency check');
-  const sig = signConsistency(identity.secretKey, state.roundId, u3);
+  const sig = signConsistency(signer.secretKey, state.roundId, u3);
   const next: ClientState = state.phase === 'unmasked' ? state : { ...state, phase: 'checked', checkedFor: u3 };
   return { state: next, message: { sig } };
 }
@@ -320,8 +332,8 @@ export function unmask(
     const signers = new Set<number>();
     for (const { index, sig } of proof.signatures) {
       const peer = state.roster!.find((c) => c.index === index);
-      if (!peer?.cert || !u3.includes(index) || signers.has(index)) continue;
-      if (verifyConsistency(peer.cert.devicePk, sig, state.roundId, u3)) signers.add(index);
+      if (!peer?.token || !u3.includes(index) || signers.has(index)) continue;
+      if (verifyConsistency(peer.token.ekPk, sig, state.roundId, u3)) signers.add(index);
     }
     if (signers.size < state.threshold) throw new Error('not enough peers confirmed the same survivor set');
   }

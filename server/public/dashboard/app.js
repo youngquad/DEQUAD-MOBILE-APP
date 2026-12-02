@@ -556,7 +556,7 @@ async function loadModel() {
       secure ? 'Secure sum' : 'Robust mean',
       secure
         ? agg.signed
-          ? 'signed: phones check each other’s certificates, so this server can’t fake participants to see one phone’s update'
+          ? `signed, anonymous: phones check each other’s one-time credentials, so this server can’t fake participants or link a phone’s rounds${agg.slotsPerDay ? ` (${agg.slotsUsedToday} of ${agg.slotsPerDay} rounds used today)` : ''}`
           : 'secure aggregation: the server only sees each round’s total, never one phone’s update'
         : 'the server sees each noised update and trims outliers',
     ),

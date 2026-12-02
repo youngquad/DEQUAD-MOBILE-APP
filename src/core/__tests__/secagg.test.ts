@@ -7,7 +7,16 @@ import {
   signedThreshold,
   type ConsistencyProof,
 } from '../secagg/protocol';
-import { issueCertificate, signingKeyPair, verifyCertificate, type DeviceIdentity } from '../secagg/identity';
+import { issueCertificate, signingKeyPair, verifyCertificate } from '../secagg/identity';
+import {
+  blindRequest,
+  blindSign,
+  epochKeyStatement,
+  finishCredential,
+  verifyToken,
+  verifyTokens,
+  type RoundCredential,
+} from '../secagg/tokens';
 import { agree, hexToBytes, prg } from '../secagg/crypto';
 import { combine as shamirCombine } from '../secagg/shamir';
 import { addInto } from '../secagg/encoding';
@@ -182,9 +191,14 @@ describe('secure aggregation round', () => {
 
 const authority = signingKeyPair(rb);
 const NOW = new Date('2026-12-02T12:00:00Z');
-const enrol = (notAfter = '2027-01-31'): DeviceIdentity => {
-  const k = signingKeyPair(rb);
-  return { secretKey: k.secretKey, cert: issueCertificate(authority.secretKey, k.publicKey, notAfter) };
+const EPOCH = '2026-12-02';
+const KEY = epochKeyStatement(authority.secretKey, EPOCH, 0);
+/** A phone gets an anonymous credential for (epoch, slot) through the real blind-signing flow. */
+const enrol = (epoch = EPOCH, slot = 0, authoritySecret = authority.secretKey): RoundCredential => {
+  const pending = blindRequest(epoch, slot, rb);
+  const blindSig = blindSign(authoritySecret, epoch, slot, pending.request.blinded);
+  const statement = epochKeyStatement(authoritySecret, epoch, slot);
+  return finishCredential(pending, blindSig, statement, signingKeyPair(() => hexToBytes(authoritySecret)).publicKey);
 };
 const signedPolicy = { minClients: 3, authorityPk: authority.publicKey, now: NOW };
 
@@ -192,7 +206,7 @@ interface Phone {
   idx: number;
   state: ClientState;
   input: number[];
-  id?: DeviceIdentity;
+  id?: RoundCredential;
 }
 
 /** Phases 1–3 for n phones (no dropouts). Returns the phones holding their masked inputs. */
@@ -210,7 +224,7 @@ function upToMasked(n: number, signed: boolean) {
   const threshold = signed ? signedThreshold(n) : plainThreshold(n);
   const sent = new Map<number, ShareKeysMessage>();
   for (const p of phones) {
-    const r = shareKeys(p.state, { threshold, clients: roster }, rb, signed ? signedPolicy : policy);
+    const r = shareKeys(p.state, { threshold, clients: roster, epochKey: signed ? KEY : undefined }, rb, signed ? signedPolicy : policy);
     p.state = r.state;
     sent.set(p.idx, r.message);
   }
@@ -230,7 +244,7 @@ function upToMasked(n: number, signed: boolean) {
 
 describe('device certificates', () => {
   it('verify only with the pinned authority, before expiry, unmodified', () => {
-    const id = enrol('2026-12-31');
+    const id = { cert: issueCertificate(authority.secretKey, signingKeyPair(rb).publicKey, '2026-12-31') };
     expect(verifyCertificate(id.cert, authority.publicKey, NOW)).toBe(true);
     expect(verifyCertificate(id.cert, authority.publicKey, new Date('2027-01-01'))).toBe(false);
     expect(verifyCertificate(id.cert, signingKeyPair(rb).publicKey, NOW)).toBe(false);
@@ -253,7 +267,7 @@ describe('signed rounds', () => {
     sum.forEach((x, j) => expect(x).toBeCloseTo(expected[j], 3));
   });
 
-  it('refuse rosters with uncertified, unsigned, replayed or duplicated devices, or a threshold ≤ 2n/3', () => {
+  it('refuse rosters with forged, wrong-slot, replayed or repeated credentials, or a threshold ≤ 2n/3', () => {
     const roundId = 'r-roster';
     const ids = Array.from({ length: 6 }, () => enrol());
     const ads = ids.map((id, i) => {
@@ -263,21 +277,24 @@ describe('signed rounds', () => {
     });
     const clients = ads.map((a, i) => ({ index: i + 1, ...a.message }));
     const me = ads[0].state;
-    const ok = { threshold: signedThreshold(6), clients };
+    const ok = { threshold: signedThreshold(6), clients, epochKey: KEY };
+    const swapLast = (extra: object) => ({ ...ok, clients: [...clients.slice(0, 5), { index: 6, ...extra } as RosterEntry] });
     expect(() => shareKeys(me, ok, rb, signedPolicy)).not.toThrow();
     expect(() => shareKeys(me, { ...ok, threshold: plainThreshold(6) }, rb, signedPolicy)).toThrow(/threshold/);
-    // A participant the server invented, certified by its own key.
-    const fakeAuthority = signingKeyPair(rb);
-    const fk = signingKeyPair(rb);
-    const fakeCert = issueCertificate(fakeAuthority.secretKey, fk.publicKey, '2027-01-31');
-    const fake = advertise(roundId, DIM, rb, { secretKey: fk.secretKey, cert: fakeCert }).message;
-    expect(() => shareKeys(me, { ...ok, clients: [...clients.slice(0, 5), { index: 6, ...fake }] }, rb, signedPolicy)).toThrow(/certificate/);
-    // A real device's advert from another round, replayed.
+    // A participant the server invented, with a credential from its own "authority".
+    const fake = advertise(roundId, DIM, rb, enrol(EPOCH, 0, signingKeyPair(rb).secretKey)).message;
+    expect(() => shareKeys(me, swapLast(fake), rb, signedPolicy)).toThrow(/credential/);
+    // A genuine credential, but for another slot: one student, two rounds' worth of seats.
+    const otherSlot = advertise(roundId, DIM, rb, enrol(EPOCH, 1)).message;
+    expect(() => shareKeys(me, swapLast(otherSlot), rb, signedPolicy)).toThrow(/credential/);
+    // A real advert from another round, replayed.
     const old = advertise('another-round', DIM, rb, ids[5]).message;
-    expect(() => shareKeys(me, { ...ok, clients: [...clients.slice(0, 5), { index: 6, ...old }] }, rb, signedPolicy)).toThrow(/sign/);
-    // The same device twice (one student, two seats).
+    expect(() => shareKeys(me, swapLast(old), rb, signedPolicy)).toThrow(/sign/);
+    // The same credential twice.
     const twice = advertise(roundId, DIM, rb, ids[1]).message;
-    expect(() => shareKeys(me, { ...ok, clients: [...clients.slice(0, 5), { index: 6, ...twice }] }, rb, signedPolicy)).toThrow(/twice/);
+    expect(() => shareKeys(me, swapLast(twice), rb, signedPolicy)).toThrow(/twice/);
+    // The round claims a different slot key from the one my credential came from.
+    expect(() => shareKeys(me, { ...ok, epochKey: epochKeyStatement(authority.secretKey, EPOCH, 1) }, rb, signedPolicy)).toThrow(/differs/);
   });
 
   it('a phone signs only one survivor set and will not unmask without enough matching signatures', () => {
@@ -323,12 +340,12 @@ describe('attacks by a malicious server', () => {
     for (const c of clients.slice(1)) addInto(y, prg(agree(sSk, hexToBytes(c.sPk), roundId, 'mask'), DIM), -1);
     decode(y).forEach((v, j) => expect(v).toBeCloseTo(secret[j], 3)); // the victim's update, exposed
 
-    // Signed: the substituted keys carry no valid signature from a certified device.
+    // Signed: the substituted keys carry no credential from the authority.
     const id = enrol();
     const v2 = advertise(roundId, DIM, rb, id);
     v2.state.index = 1;
-    const fakeRoster = { threshold: signedThreshold(n), clients: [{ index: 1, ...v2.message }, ...clients.slice(1)] };
-    expect(() => shareKeys(v2.state, fakeRoster, rb, signedPolicy)).toThrow(/certificate/);
+    const fakeRoster = { threshold: signedThreshold(n), epochKey: KEY, clients: [{ index: 1, ...v2.message }, ...clients.slice(1)] };
+    expect(() => shareKeys(v2.state, fakeRoster, rb, signedPolicy)).toThrow(/credential/);
   });
 
   /**
@@ -380,5 +397,46 @@ describe('attacks by a malicious server', () => {
     const { recovered, truth } = twoStories(false);
     recovered.forEach((v, j) => expect(v).toBeCloseTo(truth[j], 3));
     expect(() => twoStories(true)).toThrow(/not enough peers confirmed/);
+  });
+});
+
+describe('anonymous credentials (blind BLS)', () => {
+  it('the authority signs without seeing the credential it produces', () => {
+    const pending = blindRequest(EPOCH, 2, rb);
+    const blindSig = blindSign(authority.secretKey, EPOCH, 2, pending.request.blinded);
+    const cred = finishCredential(pending, blindSig, epochKeyStatement(authority.secretKey, EPOCH, 2), authority.publicKey);
+    // Everything the authority saw (the blinded point and its reply) differs from what is later shown in a round.
+    const authorityView = [pending.request.blinded, blindSig];
+    const roundView = JSON.stringify(cred.token);
+    for (const v of authorityView) expect(roundView).not.toContain(v);
+    expect(verifyToken(cred.token, epochKeyStatement(authority.secretKey, EPOCH, 2))).toBe(true);
+  });
+
+  it('a credential only works for its own day and slot', () => {
+    const cred = enrol(EPOCH, 0);
+    expect(verifyToken(cred.token, epochKeyStatement(authority.secretKey, EPOCH, 1))).toBe(false);
+    expect(verifyToken({ ...cred.token, slot: 1 }, epochKeyStatement(authority.secretKey, EPOCH, 1))).toBe(false);
+    expect(verifyToken({ ...cred.token, epoch: '2026-12-03' }, epochKeyStatement(authority.secretKey, '2026-12-03', 0))).toBe(false);
+  });
+
+  it('two credentials from the same phone share nothing that could link them', () => {
+    const a = enrol(EPOCH, 0);
+    const b = enrol(EPOCH, 1);
+    expect(a.token.ekPk).not.toBe(b.token.ekPk);
+    expect(a.token.sig).not.toBe(b.token.sig);
+  });
+
+  it('batch verification catches one bad credential among many', () => {
+    const tokens = Array.from({ length: 12 }, () => enrol().token);
+    expect(verifyTokens(tokens, KEY, rb)).toBe(true);
+    const bad = [...tokens];
+    bad[7] = { ...bad[7], ekPk: signingKeyPair(rb).publicKey };
+    expect(verifyTokens(bad, KEY, rb)).toBe(false);
+  });
+
+  it('a phone rejects a credential the authority signed with a different key than the one it published (tagging)', () => {
+    const pending = blindRequest(EPOCH, 0, rb);
+    const otherKeySig = blindSign(signingKeyPair(rb).secretKey, EPOCH, 0, pending.request.blinded);
+    expect(() => finishCredential(pending, otherKeySig, KEY, authority.publicKey)).toThrow(/invalid token/);
   });
 });

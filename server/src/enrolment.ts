@@ -12,6 +12,13 @@
  * It stores only which codes have been used: never the device key it
  * certified, so it can't later tell the aggregation server which student a
  * device key belongs to (unless it is modified to log them; see README).
+ *
+ * It also issues ANONYMOUS ROUND CREDENTIALS (POST /v1/tokens): an enrolled
+ * phone asks for one blind signature per (day, slot), at most once each. The
+ * authority signs blinded points and never sees the credentials the phone
+ * later shows in a round, so neither it nor the aggregation server can link a
+ * phone's rounds together. It keeps only a hash of the device key and which
+ * slots it has already served, so a phone can't get two seats in one round.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -23,6 +30,16 @@ import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { issueCertificate } from '../../src/core/secagg/identity';
+import {
+  blindSign,
+  epochKeyStatement,
+  epochOf,
+  TOKEN_DAYS_AHEAD,
+  TOKEN_SLOTS,
+  verifyTokenRequest,
+  type EpochKeyStatement,
+  type TokenRequest,
+} from '../../src/core/secagg/tokens';
 import { rateLimiter, socketAddress } from './app';
 
 export interface EnrolmentConfig {
@@ -76,7 +93,14 @@ export interface CodeStore {
   close(): void;
 }
 
-export function openCodeStore(path: string): CodeStore {
+export interface IssuedStore {
+  /** Records (device, epoch, slot). True only the first time: one credential per device per slot. */
+  claim(devicePk: string, epoch: string, slot: number): boolean;
+  /** Forget slots before `epoch`; they can no longer be used, so there is nothing to protect. */
+  prune(epoch: string): void;
+}
+
+export function openCodeStore(path: string): CodeStore & IssuedStore {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec(`
@@ -85,7 +109,15 @@ export function openCodeStore(path: string): CodeStore {
       code_hash TEXT PRIMARY KEY,
       used      INTEGER NOT NULL DEFAULT 0
     );
+    CREATE TABLE IF NOT EXISTS issued (
+      device_hash TEXT NOT NULL,
+      epoch       TEXT NOT NULL,
+      slot        INTEGER NOT NULL,
+      PRIMARY KEY (device_hash, epoch, slot)
+    );
   `);
+  const claim = db.prepare('INSERT OR IGNORE INTO issued (device_hash, epoch, slot) VALUES (?, ?, ?)');
+  const prune = db.prepare('DELETE FROM issued WHERE epoch < ?');
   const insert = db.prepare('INSERT OR IGNORE INTO enrolment_codes (code_hash) VALUES (?)');
   const use = db.prepare('UPDATE enrolment_codes SET used = 1 WHERE code_hash = ? AND used = 0');
   const unused = db.prepare('SELECT COUNT(*) AS n FROM enrolment_codes WHERE used = 0');
@@ -99,6 +131,13 @@ export function openCodeStore(path: string): CodeStore {
     unusedCount() {
       return (unused.get() as { n: number }).n;
     },
+    claim(devicePk, epoch, slot) {
+      const h = createHash('sha256').update(`dequad-issued|${devicePk}`).digest('hex');
+      return Number(claim.run(h, epoch, slot).changes) === 1;
+    },
+    prune(epoch) {
+      prune.run(epoch);
+    },
     close() {
       db.close();
     },
@@ -109,7 +148,7 @@ export function openCodeStore(path: string): CodeStore {
 
 export function createEnrolmentApp(deps: {
   config: EnrolmentConfig;
-  codes: CodeStore;
+  codes: CodeStore & IssuedStore;
   now?: () => Date;
   clientKey?: (c: Context) => string;
 }) {
@@ -153,6 +192,77 @@ export function createEnrolmentApp(deps: {
       if (!codes.redeem(b.code)) return c.json({ error: 'this code is not valid or has already been used' }, 403);
       const notAfter = new Date(now().getTime() + config.certValidDays * 86_400_000).toISOString().slice(0, 10);
       return c.json({ cert: issueCertificate(config.authoritySecretKey, b.devicePk, notAfter) }, 201);
+    },
+  );
+  const statements = new Map<string, EpochKeyStatement>();
+  const statementFor = (epoch: string, slot: number) => {
+    const k = `${epoch}|${slot}`;
+    let st = statements.get(k);
+    if (!st) {
+      st = epochKeyStatement(config.authoritySecretKey, epoch, slot);
+      if (statements.size > 200) statements.clear();
+      statements.set(k, st);
+    }
+    return st;
+  };
+
+  app.post(
+    '/v1/tokens',
+    bodyLimit({ maxSize: 16 * 1024, onError: (c) => c.json({ error: 'payload too large' }, 413) }),
+    async (c) => {
+      if (!allow(keyOf(c), now().getTime())) return c.json({ error: 'rate limited' }, 429);
+      let body: TokenRequest;
+      try {
+        body = await c.req.json();
+      } catch {
+        return c.json({ error: 'invalid JSON' }, 400);
+      }
+      const t = now();
+      const today = epochOf(t);
+      const last = epochOf(new Date(t.getTime() + TOKEN_DAYS_AHEAD * 86_400_000));
+      const shapeOk =
+        typeof body === 'object' &&
+        body !== null &&
+        Object.keys(body).sort().join() === 'cert,requests,sig,ts' &&
+        Array.isArray(body.requests) &&
+        body.requests.length >= 1 &&
+        body.requests.length <= TOKEN_SLOTS * (TOKEN_DAYS_AHEAD + 1) &&
+        body.requests.every(
+          (r) =>
+            typeof r === 'object' &&
+            r !== null &&
+            Object.keys(r).sort().join() === 'blinded,epoch,slot' &&
+            typeof r.epoch === 'string' &&
+            /^\d{4}-\d{2}-\d{2}$/.test(r.epoch) &&
+            r.epoch >= today &&
+            r.epoch <= last &&
+            Number.isInteger(r.slot) &&
+            r.slot >= 0 &&
+            r.slot < TOKEN_SLOTS &&
+            typeof r.blinded === 'string' &&
+            /^[0-9a-f]{96}$/.test(r.blinded),
+        ) &&
+        new Set(body.requests.map((r) => `${r.epoch}|${r.slot}`)).size === body.requests.length;
+      if (!shapeOk)
+        return c.json({ error: `requests must be distinct (epoch, slot) pairs from today to ${last}, slots 0–${TOKEN_SLOTS - 1}` }, 422);
+      const devicePk = verifyTokenRequest(body, publicKey, t);
+      if (!devicePk) return c.json({ error: 'a valid, current device certificate and signature are required' }, 403);
+
+      codes.prune(today);
+      const tokens: { epoch: string; slot: number; blindSig: string }[] = [];
+      for (const r of body.requests) {
+        let blindSig: string;
+        try {
+          blindSig = blindSign(config.authoritySecretKey, r.epoch, r.slot, r.blinded);
+        } catch {
+          continue; // not a curve point: nothing issued, nothing claimed
+        }
+        // Already served for this slot: refuse silently, or a phone could take two seats in one round.
+        if (!codes.claim(devicePk, r.epoch, r.slot)) continue;
+        tokens.push({ epoch: r.epoch, slot: r.slot, blindSig });
+      }
+      const epochKeys = tokens.map((x) => statementFor(x.epoch, x.slot));
+      return c.json({ tokens, epochKeys }, 200);
     },
   );
   app.notFound((c) => c.json({ error: 'not found' }, 404));

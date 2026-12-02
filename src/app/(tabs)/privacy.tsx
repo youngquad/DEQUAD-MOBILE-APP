@@ -6,7 +6,7 @@ import { AUTHORITY_PK, TRIGGER_ENDPOINT } from '../../state/upload';
 import { Body, Button, Card, colors, H2, Screen, Subtitle, Title, ToggleRow } from '../../ui/components';
 
 export default function Privacy() {
-  const { state, dispatch, loadDemoData, secaggStatus, identity, enrol, wipeAll } = useStore();
+  const { state, dispatch, loadDemoData, secaggStatus, identity, wallet, enrol, wipeAll } = useStore();
   const [code, setCode] = useState('');
   const [enrolMsg, setEnrolMsg] = useState<string | null>(null);
   const [enrolling, setEnrolling] = useState(false);
@@ -103,9 +103,19 @@ export default function Privacy() {
           {identity ? (
             <>
               <Body>This phone is enrolled until {identity.cert.notAfter}.</Body>
+              <Body>
+                {wallet === null
+                  ? 'Getting anonymous passes for upcoming rounds…'
+                  : wallet.credentials > 0
+                    ? `Anonymous passes: ${wallet.credentials}, covering ${wallet.daysCovered} ${wallet.daysCovered === 1 ? 'day' : 'days'}.`
+                    : 'No anonymous passes right now; this phone will ask for more when it can.'}
+              </Body>
               <Body muted>
-                Phones check each other’s certificates and signatures. That stops the university’s server, on its own, from
-                faking other phones or telling phones different stories to uncover your update.
+                Your certificate is only used to collect passes in advance. Each round you join uses a fresh pass the
+                university blind-signed without seeing it, so the server running rounds can’t tell that two rounds came
+                from the same phone, and the enrolment service doesn’t learn which rounds you joined. Phones still check
+                each other’s passes and signatures, so the server can’t, on its own, fake phones or tell phones different
+                stories to uncover your update.
               </Body>
             </>
           ) : (
