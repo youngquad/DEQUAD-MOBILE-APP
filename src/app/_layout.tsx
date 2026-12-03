@@ -6,9 +6,9 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { StoreProvider, useStore } from '../state/store';
 
 function RootNavigator() {
-  const { state } = useStore();
+  const { state, identityReady, signedIn } = useStore();
 
-  if (!state.hydrated) {
+  if (!state.hydrated || !identityReady) {
     return (
       <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
         <ActivityIndicator />
@@ -16,14 +16,17 @@ function RootNavigator() {
     );
   }
 
-  // Nobody reaches the app until they have seen what is (and isn't) collected
-  // and made their consent choices.
+  // Only signed-in students get in. Then nobody reaches the app until they have
+  // seen what is (and isn't) collected and made their consent choices.
   return (
     <Stack screenOptions={{ headerShown: false }}>
-      <Stack.Protected guard={!state.onboarded}>
+      <Stack.Protected guard={!signedIn}>
+        <Stack.Screen name="sign-in" />
+      </Stack.Protected>
+      <Stack.Protected guard={signedIn && !state.onboarded}>
         <Stack.Screen name="onboarding" />
       </Stack.Protected>
-      <Stack.Protected guard={state.onboarded}>
+      <Stack.Protected guard={signedIn && state.onboarded}>
         <Stack.Screen name="(tabs)" />
       </Stack.Protected>
     </Stack>

@@ -116,26 +116,48 @@ export async function loadIdentity(now = new Date()): Promise<DeviceIdentity | n
 
 export type EnrolResult = { ok: true; identity: DeviceIdentity } | { ok: false; error: string };
 
-/** Create a fresh signing key and have the enrolment authority certify it with a one-time code. */
-export async function enrolDevice(code: string): Promise<EnrolResult> {
-  if (!AUTHORITY_PK || !ENROL_ENDPOINT) return { ok: false, error: 'Enrolment isn’t set up in this version of the app.' };
-  const keys = signingKeyPair(randomBytes);
-  let res: Response;
+// ---- Student sign-in (university email + one-time code) -----------------------
+
+/** Can this build sign students in? Needs the enrolment service and its pinned key. */
+export const SIGN_IN_AVAILABLE = !!(AUTHORITY_PK && ENROL_ENDPOINT);
+
+export type LoginStep = { ok: true } | { ok: false; error: string };
+
+async function postEnrol(path: string, body: unknown): Promise<{ status: number; body: any } | null> {
   try {
-    res = await fetch(`${ENROL_ENDPOINT}/v1/enrol`, {
+    const res = await fetch(`${ENROL_ENDPOINT}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ code: code.trim(), devicePk: keys.publicKey }),
+      body: JSON.stringify(body),
     });
+    return { status: res.status, body: await res.json().catch(() => null) };
   } catch {
-    return { ok: false, error: 'Couldn’t reach the enrolment service. Check your connection and try again.' };
+    return null;
   }
-  if (res.status === 403) return { ok: false, error: 'That code isn’t valid or has already been used.' };
-  if (res.status !== 201) return { ok: false, error: 'Enrolment failed. Please try again later.' };
-  const cert = ((await res.json()) as { cert?: unknown }).cert;
-  // Trust the certificate only if the pinned authority signed it, for the key we just made.
-  if (!verifyCertificate(cert, AUTHORITY_PK, new Date()) || cert.devicePk !== keys.publicKey)
-    return { ok: false, error: 'The enrolment service returned an invalid certificate.' };
+}
+
+/** Ask for a sign-in code to be emailed to the student's university address. */
+export async function startSignIn(email: string): Promise<LoginStep> {
+  if (!SIGN_IN_AVAILABLE) return { ok: false, error: 'Sign-in isn’t set up in this version of the app.' };
+  const r = await postEnrol('/v1/login/start', { email: email.trim() });
+  if (!r) return { ok: false, error: 'Couldn’t reach the university. Check your connection and try again.' };
+  if (r.status === 202) return { ok: true };
+  return { ok: false, error: typeof r.body?.error === 'string' ? r.body.error : 'Something went wrong. Please try again.' };
+}
+
+/**
+ * Check the code. On success the university certifies a fresh signing key made on this phone (kept in the
+ * keychain), which is what "signed in" means here: the certificate is checked against the pinned authority key.
+ */
+export async function finishSignIn(email: string, code: string): Promise<EnrolResult> {
+  if (!SIGN_IN_AVAILABLE) return { ok: false, error: 'Sign-in isn’t set up in this version of the app.' };
+  const keys = signingKeyPair(randomBytes);
+  const r = await postEnrol('/v1/login/verify', { email: email.trim(), code: code.replace(/\s/g, ''), devicePk: keys.publicKey });
+  if (!r) return { ok: false, error: 'Couldn’t reach the university. Check your connection and try again.' };
+  if (r.status !== 201) return { ok: false, error: typeof r.body?.error === 'string' ? r.body.error : 'Sign-in failed. Please try again.' };
+  const cert = r.body?.cert;
+  if (!verifyCertificate(cert, AUTHORITY_PK!, new Date()) || cert.devicePk !== keys.publicKey)
+    return { ok: false, error: 'The university returned an invalid sign-in. Please try again.' };
   await setSigningSecret(keys.secretKey);
   await AsyncStorage.setItem(CERT_KEY, JSON.stringify(cert));
   return { ok: true, identity: { secretKey: keys.secretKey, cert } };

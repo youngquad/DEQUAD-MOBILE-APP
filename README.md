@@ -16,6 +16,11 @@ npm run simulate        # prints the fairness comparison table
 npm run typecheck
 ```
 
+Only students can use the app: it opens on a sign-in screen where they enter their university email and a
+6-digit code (set up in [server/README.md](server/README.md#student-sign-in-only-students-can-use-the-app)).
+A development build without `EXPO_PUBLIC_ENROL_ENDPOINT` and `EXPO_PUBLIC_SECAGG_AUTHORITY_KEY` skips sign-in,
+so Expo Go works without a server.
+
 New users see onboarding and consent first. On the **Today** tab, tap **Load demo data** to fill the app with
 ten weeks of a student whose routine starts to drift.
 
@@ -68,12 +73,12 @@ disengage mid-term. The run compares fixed cohort-wide thresholds (a "legacy das
   (`src/core/fairness.ts`) is still the main check for now.
 - No VLE/LMS integration: signals are self-logged or demo data. A real deployment would read them on-device via
   LTI/xAPI with consent.
-- No authentication, encrypted storage for the main local data (only secure-aggregation round secrets are
+- No university SSO (students sign in with an emailed code instead), encrypted storage for the main local data (only secure-aggregation round secrets are
   encrypted today, with a key in `expo-secure-store`; consider SQLCipher), notifications, or accessibility audit.
 - Secure aggregation has an honest-but-curious mode and a signed, malicious-server mode with a separate
   enrolment authority. Neither has had a security review (see `server/README.md`).
-- On web, `Alert` dialogs (for example "When was it due?" and the delete confirmation) don't appear. These are
-  native-first flows.
+- On web, `Alert` dialogs with choices (for example "When was it due?") don't appear. These are native-first
+  flows. Sign out and delete use the browser's confirm dialog instead.
 - The model weights and population priors are hand-set placeholders until trained on trial data.
 
 ## Project layout

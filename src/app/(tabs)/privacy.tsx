@@ -1,26 +1,23 @@
 import React, { useEffect, useState } from 'react';
-import { Alert, StyleSheet, Text, TextInput, View } from 'react-native';
+import { StyleSheet, Text, View } from 'react-native';
 import { eventCost, inWindow, spentNow, WINDOW_DAYS, type LedgerEvent } from '../../core/ledger';
 import type { Consent } from '../../core/engine';
 import { PRIVACY_BUDGET, useStore } from '../../state/store';
 import { OHTTP_RELAY } from '../../state/serverHttp';
 import { forkEvidence, LOG_TRUST } from '../../state/transparency';
 import { AUTHORITY_PK, TRIGGER_ENDPOINT } from '../../state/upload';
+import { confirmDestructive } from '../../ui/confirm';
 import { Body, Button, Card, colors, H2, Screen, Subtitle, Title, ToggleRow } from '../../ui/components';
 
 export default function Privacy() {
-  const { state, dispatch, loadDemoData, secaggStatus, identity, wallet, enrol, wipeAll } = useStore();
-  const [code, setCode] = useState('');
-  const [enrolMsg, setEnrolMsg] = useState<string | null>(null);
-  const [enrolling, setEnrolling] = useState(false);
-  const submitCode = async () => {
-    setEnrolling(true);
-    setEnrolMsg(null);
-    const r = await enrol(code);
-    setEnrolling(false);
-    if (r.ok) setCode('');
-    else setEnrolMsg(r.error);
-  };
+  const { state, dispatch, loadDemoData, secaggStatus, identity, wallet, wipeAll } = useStore();
+  const signOut = () =>
+    confirmDestructive(
+      'Sign out?',
+      'Signing out also deletes everything DEQUAD stored on this phone, so the next person to sign in can’t see it.',
+      'Sign out and delete',
+      wipeAll,
+    );
   const [fork, setFork] = useState<string | null>(null);
   useEffect(() => {
     forkEvidence().then(setFork);
@@ -126,12 +123,19 @@ export default function Privacy() {
         </Card>
       ) : null}
 
-      {AUTHORITY_PK && state.consent.federatedLearning ? (
+      {identity ? (
         <Card>
-          <H2>Device certificate</H2>
+          <H2>Your account</H2>
+          <Body>Signed in as a student until {identity.cert.notAfter}. After that you’ll be asked to sign in again.</Body>
+          <Button label="Sign out" variant="secondary" onPress={signOut} />
+        </Card>
+      ) : null}
+
+      {AUTHORITY_PK && identity && state.consent.federatedLearning ? (
+        <Card>
+          <H2>Anonymous passes</H2>
           {identity ? (
             <>
-              <Body>This phone is enrolled until {identity.cert.notAfter}.</Body>
               <Body>
                 {wallet === null
                   ? 'Getting anonymous passes for upcoming rounds…'
@@ -140,40 +144,14 @@ export default function Privacy() {
                     : 'No anonymous passes right now; this phone will ask for more when it can.'}
               </Body>
               <Body muted>
-                Your certificate is only used to collect passes in advance. Each round you join uses a fresh pass the
+                Your sign-in is only used to collect passes in advance. Each round you join uses a fresh pass the
                 university blind-signed without seeing it, so the server running rounds can’t tell that two rounds came
                 from the same phone, and the enrolment service doesn’t learn which rounds you joined. Phones still check
                 each other’s passes and signatures, so the server can’t, on its own, fake phones or tell phones different
                 stories to uncover your update.
               </Body>
             </>
-          ) : (
-            <>
-              <Body>
-                To help improve the shared model, enrol this phone with the one-time code from your university. Each code
-                works once.
-              </Body>
-              <TextInput
-                accessibilityLabel="Enrolment code"
-                placeholder="XXXX-XXXX-XXXX"
-                autoCapitalize="characters"
-                autoCorrect={false}
-                value={code}
-                onChangeText={setCode}
-                style={styles.input}
-              />
-              <Button
-                label={enrolling ? 'Enrolling…' : 'Enrol this phone'}
-                onPress={submitCode}
-                disabled={enrolling || !code.trim()}
-              />
-              {enrolMsg ? (
-                <Text accessibilityRole="alert" style={styles.error}>
-                  {enrolMsg}
-                </Text>
-              ) : null}
-            </>
-          )}
+          ) : null}
         </Card>
       ) : null}
 
@@ -184,10 +162,7 @@ export default function Privacy() {
           label="Delete everything"
           variant="secondary"
           onPress={() =>
-            Alert.alert('Delete everything?', 'This removes all your data and settings from this phone.', [
-              { text: 'Cancel', style: 'cancel' },
-              { text: 'Delete', style: 'destructive', onPress: wipeAll },
-            ])
+            confirmDestructive('Delete everything?', 'This removes all your data and settings from this phone.', 'Delete', wipeAll)
           }
         />
       </Card>
@@ -252,16 +227,4 @@ function PrivacyBudget({ events, heldBack }: { events: LedgerEvent[]; heldBack: 
 const styles = StyleSheet.create({
   meter: { height: 10, borderRadius: 5, backgroundColor: colors.border, overflow: 'hidden', marginVertical: 8 },
   meterFill: { height: '100%', borderTopRightRadius: 4, borderBottomRightRadius: 4 },
-  input: {
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 16,
-    letterSpacing: 1,
-    color: colors.text,
-    backgroundColor: colors.card,
-  },
-  error: { color: colors.care, fontSize: 14 },
 });

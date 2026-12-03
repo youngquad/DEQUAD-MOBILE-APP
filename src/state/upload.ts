@@ -6,7 +6,7 @@
  *   EXPO_PUBLIC_TRIGGER_ENDPOINT=https://dequad.example.ac.uk
  *   EXPO_PUBLIC_INGEST_KEY=...
  *   EXPO_PUBLIC_SECAGG_AUTHORITY_KEY=...   (optional: signed secure aggregation)
- *   EXPO_PUBLIC_ENROL_ENDPOINT=https://enrol.dequad.example.ac.uk
+ *   EXPO_PUBLIC_ENROL_ENDPOINT=https://enrol.dequad.example.ac.uk   (with the key above: students must sign in)
  *   EXPO_PUBLIC_OHTTP_RELAY=https://relay.example.org      (optional: hide the phone's address; see serverHttp.ts)
  *   EXPO_PUBLIC_OHTTP_KEYS=...                              (the gateway key config to pin)
  * The ingest key ships inside the app, so treat it as an anti-spam token, not
@@ -17,7 +17,7 @@ import type { RiskModel } from '../core/risk';
 import type { FederatedUpdate, NudgeTrigger } from '../core/types';
 import { serverRequest } from './serverHttp';
 import { checkLogged } from './transparency';
-import { modelEntry, type LogProof } from '../core/transparency';
+import { modelEntry, type LogProof } from '../core/transparency/log';
 import type { OutboxItem } from './store';
 
 export const TRIGGER_ENDPOINT = process.env.EXPO_PUBLIC_TRIGGER_ENDPOINT?.replace(/\/+$/, '') || null;

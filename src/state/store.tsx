@@ -24,7 +24,8 @@ import {
   refillWallet,
   type WalletSummary,
   clearSecAgg,
-  enrolDevice,
+  finishSignIn,
+  SIGN_IN_AVAILABLE,
   http as secaggHttp,
   loadIdentity,
   loadSession,
@@ -272,8 +273,16 @@ interface Ctx {
   identity: DeviceIdentity | null;
   /** Signed rounds: how many anonymous round credentials this device holds. */
   wallet: WalletSummary | null;
-  enrol: (code: string) => Promise<EnrolResult>;
-  /** "Delete everything": app data, round secrets and the device identity. */
+  /** False until the stored sign-in has been checked. */
+  identityReady: boolean;
+  /**
+   * Only signed-in students get into the app. Development builds with no enrolment service configured skip
+   * sign-in so the app can be tried on its own; release builds never do.
+   */
+  signedIn: boolean;
+  /** Check an emailed sign-in code; on success the student is signed in on this phone. */
+  signIn: (email: string, code: string) => Promise<EnrolResult>;
+  /** "Delete everything" (also used to sign out): app data, round secrets and the sign-in. */
   wipeAll: () => void;
 }
 
@@ -407,9 +416,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const refreshWallet = useCallback((id: DeviceIdentity) => {
     refillWallet(id).then(setWallet, () => {});
   }, []);
+  const [identityReady, setIdentityReady] = useState(false);
   useEffect(() => {
-    loadIdentity().then(setIdentity);
+    loadIdentity().then((id) => {
+      setIdentity(id);
+      setIdentityReady(true);
+    });
   }, []);
+  // A certificate lasts a term. Once it expires the student must sign in again, even if the app stays open.
+  useEffect(() => {
+    if (!identity) return;
+    const ms = Date.parse(`${identity.cert.notAfter}T23:59:59Z`) - Date.now();
+    const timer = setTimeout(() => setIdentity(null), Math.max(0, Math.min(ms, 2 ** 31 - 1)));
+    return () => clearTimeout(timer);
+  }, [identity]);
+  const signedIn = identity !== null || (!SIGN_IN_AVAILABLE && __DEV__);
   // Keep a few days of anonymous credentials in hand. Ask while the app is open,
   // not just before a round, so the time of asking says nothing about which round follows.
   useEffect(() => {
@@ -426,8 +447,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       clearInterval(timer);
     };
   }, [identity]);
-  const enrol = useCallback(async (code: string) => {
-    const r = await enrolDevice(code);
+  const signIn = useCallback(async (email: string, code: string) => {
+    const r = await finishSignIn(email, code);
     if (r.ok) setIdentity(r.identity);
     return r;
   }, []);
@@ -513,8 +534,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [state.persona]);
 
   const value = useMemo(
-    () => ({ state, assessment, dispatch, log, loadDemoData, secaggStatus, identity, wallet, enrol, wipeAll }),
-    [state, assessment, log, loadDemoData, secaggStatus, identity, wallet, enrol, wipeAll],
+    () => ({ state, assessment, dispatch, log, loadDemoData, secaggStatus, identity, wallet, identityReady, signedIn, signIn, wipeAll }),
+    [state, assessment, log, loadDemoData, secaggStatus, identity, wallet, identityReady, signedIn, signIn, wipeAll],
   );
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
 }

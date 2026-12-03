@@ -232,8 +232,9 @@ sends a plain update, whatever the server says.
 
 **Enrolment authority** (`src/enrolment.ts`). This is a separate service with its own key and database, and the
 separation is the point. If the aggregation server could issue certificates, it could invent participants and
-the signatures would prove nothing. Each service refuses to start with the other's configuration. In this
-prototype, one-time codes stand in for a university SSO login:
+the signatures would prove nothing. Each service refuses to start with the other's configuration. Students get
+their certificate by signing in with their university email (next section). One-time codes still work for
+trials without email:
 
 ```bash
 npm run authority:keygen -- ./authority/authority.key   # prints the public key
@@ -250,6 +251,48 @@ AUTHORITY_SECRET_KEY=$(cat ./authority/authority.key) npm run enrol   # POST /v1
 Codes are about 59 bits, stored only as hashes, usable once, and rate-limited (10 attempts a minute per
 address). The authority stores **which codes were used, not which device key it certified**. Certificates last
 `CERT_VALID_DAYS` (default 120, about a term).
+
+### Student sign-in (only students can use the app)
+
+The app opens on a sign-in screen. A student types their university email, the enrolment authority emails a
+6-digit code, and entering it gets the phone its device certificate. Until then the app shows nothing else, and
+it asks again when the certificate expires (`CERT_VALID_DAYS`). Signing out deletes everything on the phone.
+
+Turn it on for the enrolment service:
+
+| Variable | Meaning |
+|---|---|
+| `STUDENT_EMAIL_DOMAINS` | Comma-separated domains that count as students, e.g. `student.uni.ac.uk`. Subdomains are accepted too. Use the domain only students have, not the staff one. |
+| `RESEND_API_KEY`, `MAIL_FROM` | Sends codes through [Resend](https://resend.com). `MAIL_FROM` must be on a domain you verified there, e.g. `DEQUAD <login@dequad.uni.ac.uk>`. |
+| `MAIL_PROVIDER` | `resend` (default when a key is set) or `log`, which prints codes to the console for local testing. `log` is refused when `NODE_ENV=production`. |
+| `MAX_DEVICES_PER_STUDENT` | Phones one email can sign in, default 3. |
+| `LOGIN_RATE_LIMIT_PER_MINUTE` | Sign-in requests a minute per address, default 60. |
+| `LOGIN_DEMO_ACCOUNT` | Optional `email:123456` login that needs no email, for App Store review. Remove it after review. |
+
+```bash
+AUTHORITY_SECRET_KEY=$(cat ./authority/authority.key) STUDENT_EMAIL_DOMAINS=student.uni.ac.uk \
+  RESEND_API_KEY=re_... MAIL_FROM="DEQUAD <login@dequad.uni.ac.uk>" NODE_ENV=production npm run enrol
+```
+
+The app build needs `EXPO_PUBLIC_ENROL_ENDPOINT` (this service's URL) and `EXPO_PUBLIC_SECAGG_AUTHORITY_KEY`
+(its public key). A development build without them skips sign-in so you can try the app in Expo Go; a release
+build without them can't be signed in to.
+
+Endpoints: `GET /v1/login` (`{enabled, domains}`), `POST /v1/login/start {email}` and
+`POST /v1/login/verify {email, code, devicePk}` → `{cert}`.
+
+What it keeps, and limits:
+- **No email addresses are stored.** The authority keeps a keyed hash (HMAC with its secret) of each email, for
+  rate limits and the device count, and a keyed hash of each code. The certificate doesn't contain the email,
+  and the aggregation server never sees either. The email proves "is a student"; it isn't linked to what a
+  phone later shares. Resend does see the address and the code in transit.
+- Codes last 10 minutes, work once, and allow 5 tries. A student can ask for 5 codes an hour.
+- Wrong domain → "use your university email"; too many phones → refused until older certificates expire.
+- On web, the signing key is kept in memory, so a page reload signs you out. Phones keep it in the Keychain
+  (iOS) or Keystore (Android).
+
+Measured in the real web app against the service: a Gmail address is refused, a wrong code is refused, the
+emailed code signs in and onboarding appears; signing out returns to the sign-in screen.
 
 ### Anonymous credentials (unlinkable participation)
 

@@ -41,6 +41,7 @@ import {
   type TokenRequest,
 } from '../../src/core/secagg/tokens';
 import { rateLimiter, socketAddress } from './app';
+import { loadLoginConfig, mailerFor, mountStudentLogin, type LoginConfig, type Mailer } from './studentLogin';
 
 export interface EnrolmentConfig {
   port: number;
@@ -52,6 +53,10 @@ export interface EnrolmentConfig {
   rateLimitPerMinute: number;
   trustProxy: boolean;
   corsOrigins: string[];
+  /** Student sign-in with a university email code. Null when STUDENT_EMAIL_DOMAINS is unset. */
+  login: LoginConfig | null;
+  /** Sign-in requests per address per minute. Higher than enrolment: a whole campus can share one address. */
+  loginRateLimitPerMinute: number;
 }
 
 export function loadEnrolmentConfig(env: NodeJS.ProcessEnv = process.env): EnrolmentConfig {
@@ -67,6 +72,8 @@ export function loadEnrolmentConfig(env: NodeJS.ProcessEnv = process.env): Enrol
     rateLimitPerMinute: Number(env.ENROL_RATE_LIMIT_PER_MINUTE ?? 10),
     trustProxy: env.TRUST_PROXY === 'true',
     corsOrigins: (env.CORS_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+    login: loadLoginConfig(env),
+    loginRateLimitPerMinute: Number(env.LOGIN_RATE_LIMIT_PER_MINUTE ?? 60),
   };
 }
 
@@ -151,6 +158,8 @@ export function createEnrolmentApp(deps: {
   codes: CodeStore & IssuedStore;
   now?: () => Date;
   clientKey?: (c: Context) => string;
+  /** Sends sign-in codes. Defaults to the configured provider. */
+  mailer?: Mailer;
 }) {
   const { config, codes } = deps;
   const now = deps.now ?? (() => new Date());
@@ -265,6 +274,22 @@ export function createEnrolmentApp(deps: {
       return c.json({ tokens, epochKeys }, 200);
     },
   );
+  if (config.login) {
+    const allowLogin = rateLimiter(config.loginRateLimitPerMinute);
+    mountStudentLogin(app, {
+      config: config.login,
+      dbPath: config.dbPath,
+      authoritySecretKey: config.authoritySecretKey,
+      certValidDays: config.certValidDays,
+      mailer: deps.mailer ?? mailerFor(config.login.mail),
+      now,
+      rateLimit: async (c, next) => {
+        if (!allowLogin(keyOf(c), now().getTime())) return c.json({ error: 'Too many requests. Please wait a minute.' }, 429);
+        await next();
+      },
+    });
+  }
+  app.get('/v1/login', (c) => c.json({ enabled: !!config.login, domains: config.login?.domains ?? [] }));
   app.notFound((c) => c.json({ error: 'not found' }, 404));
   return app;
 }
