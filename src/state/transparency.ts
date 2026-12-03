@@ -11,7 +11,7 @@
  * and treats a different root for the same size as proof the log forked.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { checkFreshness, verifyLogged, type LogEntry, type LogProof, type LogTrust, type SeenCheckpoint } from '../core/transparency';
+import { checkFreshness, verifyLogged, type LogEntry, type LogProof, type LogTrust, type SeenCheckpoint } from '../core/transparency/log';
 
 const hexList = (v: string | undefined) =>
   (v ?? '')

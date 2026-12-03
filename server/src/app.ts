@@ -17,7 +17,7 @@ import { openSecAgg, type SecAggCoordinator } from './secagg';
 import { mountSecAgg } from './secaggRoutes';
 import { keyConfigHex, mountGateway } from './gateway';
 import { mountTransparencyLog, openTransparencyLog, type TransparencyLog } from './translog';
-import { modelEntry } from '../../src/core/transparency';
+import { modelEntry } from '../../src/core/transparency/log';
 
 export const MAX_BATCH = 10;
 

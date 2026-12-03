@@ -10,7 +10,8 @@
  * anything outside the history the witnesses saw.
  */
 import { bytesToHex, hexToBytes } from '../../src/core/secagg/crypto';
-import { cosign, verifyCheckpointSig, verifyConsistency, type Checkpoint } from '../../src/core/transparency';
+import { cosign, verifyCheckpointSig, type Checkpoint } from '../../src/core/transparency/log';
+import { verifyConsistency } from '../../src/core/transparency/merkle';
 import { ed25519 } from '@noble/curves/ed25519.js';
 
 export interface WitnessState {

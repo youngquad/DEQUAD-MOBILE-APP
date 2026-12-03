@@ -6,7 +6,7 @@ import { maybeRunRound, privacySummary, validateUpdate } from './federated';
 import type { ModelRecord, ModelStore } from './modelStore';
 import type { SecAggCoordinator } from './secagg';
 import type { TransparencyLog } from './translog';
-import { modelEntry } from '../../src/core/transparency';
+import { modelEntry } from '../../src/core/transparency/log';
 
 export const MAX_UPDATE_BATCH = 5;
 

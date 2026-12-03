@@ -12,7 +12,7 @@ import { openModelStore } from '../src/modelStore';
 import { openSecAgg } from '../src/secagg';
 import { openTransparencyLog } from '../src/translog';
 import { witnessOnce, witnessPublicKey, type WitnessState } from '../src/witness';
-import { modelEntry, verifyLogged, type LogTrust } from '../../src/core/transparency';
+import { modelEntry, verifyLogged, type LogTrust } from '../../src/core/transparency/log';
 import { DEFAULT_MODEL } from '../../src/core/risk';
 
 const LOG = nodeRandom(32).toString('hex');

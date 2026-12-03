@@ -19,7 +19,7 @@ import * as Crypto from 'expo-crypto';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { createOhttpTransport, decodeKeyConfigs, type KeyConfig } from '../core/ohttp';
 import { checkLogged, LOG_TRUST } from './transparency';
-import type { LogProof } from '../core/transparency';
+import type { LogProof } from '../core/transparency/log';
 
 // Read here rather than imported from upload.ts, which imports this module.
 const TRIGGER_ENDPOINT = process.env.EXPO_PUBLIC_TRIGGER_ENDPOINT?.replace(/\/+$/, '') || null;

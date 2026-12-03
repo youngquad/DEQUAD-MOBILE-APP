@@ -4,7 +4,7 @@ import { bodyLimit } from 'hono/body-limit';
 import type { Config } from './config';
 import type { Reply, SecAggCoordinator } from './secagg';
 import type { TransparencyLog } from './translog';
-import type { LogEntry } from '../../src/core/transparency';
+import type { LogEntry } from '../../src/core/transparency/log';
 
 /**
  * Participant endpoints for secure aggregation. All need the ingest key; each

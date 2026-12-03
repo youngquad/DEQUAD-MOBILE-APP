@@ -18,14 +18,12 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import type { Hono, MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { bytesToHex, hexToBytes } from '../../src/core/secagg/crypto';
+import { consistencyProof, inclusionProof, rootOf } from '../../src/core/transparency/merkle';
 import {
   auditEntries,
-  consistencyProof,
   entryBytes,
   entryLeafHash,
-  inclusionProof,
   LOG_ORIGIN,
-  rootOf,
   signCheckpoint,
   verifyCosignature,
   type Checkpoint,
@@ -33,7 +31,7 @@ import {
   type CosignedCheckpoint,
   type LogEntry,
   type LogProof,
-} from '../../src/core/transparency';
+} from '../../src/core/transparency/log';
 
 export interface TransparencyLog {
   publicKey: string;
